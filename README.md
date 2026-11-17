@@ -77,12 +77,11 @@ que resolver es que la LAN llegue a la VM (sección 7).
 git clone <este repo> ~/toolbox-distcc
 cd ~/toolbox-distcc
 chmod +x master.sh slave.sh
-
-# secreto compartido (se genera una vez)
-./master.sh init
 ```
 
-Dentro de la VM, el toolbox ya lo tenés; sólo faltan las herramientas:
+No hay nada que configurar: el secreto se genera solo la primera vez que corrés
+`master.sh`, y los slaves lo piden en su primer contacto. Dentro de la VM, el
+toolbox ya lo tenés; sólo faltan las herramientas:
 
 ```bash
 toolbox create -c build-env
@@ -101,15 +100,19 @@ git clone <este repo> ~/toolbox-distcc
 cd ~/toolbox-distcc
 chmod +x master.sh slave.sh
 
-# construir la imagen UNA vez (esto sí necesita internet la primera vez)
+# construir la imagen UNA vez (único paso que necesita internet)
 podman build -t localhost/toolbox-distcc:alpine -f Containerfile.alpine .
-
-# copiar el secreto del master
-scp master:~/.config/toolbox-distcc/secret ~/.config/toolbox-distcc/secret
+# sin internet en esa máquina: construila en otra y pasala con
+#   podman save localhost/toolbox-distcc:alpine | ssh slave podman load
 
 # arrancar
 ./slave.sh
 ```
+
+Eso es todo. El slave encuentra el master, pide el secreto en el primer contacto
+(queda guardado en `~/.config/toolbox-distcc/secret`) y se queda esperando.
+Las máquinas de los slaves **no usan GNOME Boxes**: podman corre directo sobre
+el fierro.
 
 `slave.sh` detecta podman, entra al contenedor con `--network=host` (para ver la
 LAN) y `--userns=keep-id` (para que los archivos en `$HOME` sigan siendo tuyos),
@@ -329,6 +332,9 @@ ss -ltnp | grep 47824       # el hub escuchando
 - Todo el protocolo va firmado con HMAC-SHA256 usando un secreto compartido
   (`~/.config/toolbox-distcc/secret`, modo 600). Sin el secreto, un slave no se
   registra y un job no se ejecuta.
+- El secreto se genera solo en el master y se entrega al slave en el primer
+  contacto (trust-on-first-use, como un `ssh` la primera vez). Si no querés eso,
+  poné `TD_ENROLL=0` en el master y copiá el archivo a mano.
 - Hay ventana de reloj (±5 min) y caché de nonces contra replay.
 - **No hay cifrado del tráfico.** Es una LAN de confianza. Si no lo es, corré
   todo dentro de WireGuard.
@@ -375,5 +381,7 @@ config.example.env     plantilla de configuración
 tests/                 suite end-to-end con socat falso
 ```
 
-Configuración: `~/.config/toolbox-distcc/config.env` (ver `config.example.env`).
-Todo se puede pisar por variable de entorno.
+**No hay nada que configurar.** El archivo `~/.config/toolbox-distcc/config.env`
+es opcional y sólo sirve para tres casos raros: master detrás de NAT
+(`TD_MASTER`), desactivar el enrolamiento (`TD_ENROLL=0`) o cambiar puertos.
+Ver `config.example.env`.

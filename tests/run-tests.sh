@@ -108,6 +108,17 @@ check "slots follow the cap" "grep -q 'slots=$EXPECT_SLOTS ' '$TMP/cpu.out'"
 check "cpu-limited job runs" 'grep -q "cpu-limited-ok" "$TMP/cpu2.out"'
 check "bad cpu percent rejected" '! "$ROOT/slave.sh" 150 --status >/dev/null 2>&1'
 
+echo "== automatic enrollment (no secret on the slave)"
+TD_CONFIG_DIR=$TMP/enroll-config TD_STATE=$TMP/enroll-state \
+TD_PIDFILE=$TMP/enroll-state/slave.pid TD_WORKDIR=$TMP/enroll-jobs \
+TD_MASTER=127.0.0.1 "$ROOT/slave.sh" > "$TMP/enroll.log" 2>&1 &
+PIDS+=($!)
+sleep 2
+check "slave enrolled itself" 'grep -q "saved the master secret" "$TMP/enroll.log"'
+check "secret file written" '[ -s "$TMP/enroll-config/secret" ]'
+"$ROOT/master.sh" status > "$TMP/status3.out" 2>&1
+check "enrolled slave registered" '[ "$(grep -c "^$HOST" "$TMP/status3.out")" -eq 3 ]'
+
 echo
 printf 'passed: %d  failed: %d\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

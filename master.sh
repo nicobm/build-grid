@@ -39,6 +39,7 @@ TD_DISCOVER_PORT=${TD_DISCOVER_PORT:-47823}
 TD_CONTAINER=${TD_CONTAINER:-build-env}
 TD_BACKEND=${TD_BACKEND:-auto}   # auto | toolbox | podman | host
 TD_IMAGE=${TD_IMAGE:-}          # empty = autodetect local image
+TD_ENROLL=${TD_ENROLL:-1}       # 1 = a new slave gets the secret on first contact
 TD_STATE=${TD_STATE:-$HOME/.cache/toolbox-distcc/state}
 TD_HUB_DIR=${TD_HUB_DIR:-$TD_STATE/hub}
 TD_HUB_PIDFILE=${TD_HUB_PIDFILE:-$TD_STATE/hub.pid}
@@ -132,7 +133,13 @@ load_secret() {
     [ -n "$TD_SECRET" ] && { export TD_SECRET; return 0; }
     local f=$TD_CONFIG_DIR/secret
     [ -r "$f" ] && TD_SECRET=$(<"$f")
-    [ -n "$TD_SECRET" ] || die "no secret. Run: ./master.sh init"
+    if [ -z "$TD_SECRET" ]; then
+        mkdir -p "$TD_CONFIG_DIR"
+        chmod 700 "$TD_CONFIG_DIR" 2>/dev/null
+        TD_SECRET=$(rand_hex 32)
+        ( umask 077; printf '%s\n' "$TD_SECRET" > "$f" )
+        log "generated a new secret in $f"
+    fi
     export TD_SECRET
 }
 
@@ -145,9 +152,15 @@ td_env_pairs() {
     local v
     for v in TD_NO_TOOLBOX TD_SECRET TD_PORT TD_DISCOVER_PORT TD_CONTAINER \
         TD_STATE TD_HUB_DIR TD_HUB_PIDFILE TD_SLOTS TD_NICE TD_SOCAT TD_CPU \
-        TD_LIMIT_MODE TD_DISTCC_PORT TD_BACKEND TD_IMAGE; do
+        TD_LIMIT_MODE TD_DISTCC_PORT TD_BACKEND TD_IMAGE TD_ENROLL; do
         printf '%s\0' "$v=${!v:-}"
     done
+}
+
+toolbox_first_container() {
+    toolbox list -c 2>/dev/null | awk 'NR > 1 && NF {
+        if ($2 ~ /^[0-9a-f]+$/) print $3; else print $2
+    }' | head -1
 }
 
 container_image() {
@@ -165,6 +178,14 @@ container_image() {
 ensure_container() {
     [ "${TD_NO_TOOLBOX:-0}" = 1 ] && return 0
     in_container && return 0
+
+    # If the default container name is not there, use whatever toolbox has.
+    if command -v toolbox >/dev/null 2>&1 &&
+        ! toolbox list -c 2>/dev/null | grep -qw -- "$TD_CONTAINER"; then
+        local alt
+        alt=$(toolbox_first_container)
+        [ -n "$alt" ] && TD_CONTAINER=$alt
+    fi
 
     local backend=${TD_BACKEND:-auto}
     if [ "$backend" = auto ]; then
@@ -255,6 +276,18 @@ handle_conn() {
     IFS= read -r -t 10 line || exit 1
     case $line in
         "TD1 PING"*) printf 'TD1 PONG role=master\n'; exit 0 ;;
+        "TD1 ENROLL "*)
+            if [ "${TD_ENROLL:-1}" = 1 ]; then
+                printf 'TD1 ENROLLED %s\n' "$TD_SECRET" >&1
+                log "enrolled new slave from ${SOCAT_PEERADDR:-unknown}"
+                IFS= read -r -t 10 line || exit 1
+            else
+                printf 'TD1 ERR enrollment disabled\n'
+                exit 1
+            fi
+            ;;
+    esac
+    case $line in
         "TD1 HELLO "*) ;;
         *) printf 'TD1 ERR expected HELLO\n'; exit 1 ;;
     esac
@@ -690,10 +723,10 @@ cmd_init() {
 
 Shared secret: $s
 
-On every slave, either copy the file:
-  scp $f slave:~/.config/toolbox-distcc/secret
+You normally do not need this: slaves ask for the secret on their first
+contact and save it themselves. Use it only if you set TD_ENROLL=0 on the
+master, or to pre-seed a machine:
 
-or start the worker with it:
   TD_SECRET=$s ./slave.sh
 
 EOF

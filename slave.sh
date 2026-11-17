@@ -34,6 +34,7 @@ TD_DISCOVER_PORT=${TD_DISCOVER_PORT:-47823}  # discovery (UDP)
 TD_CONTAINER=${TD_CONTAINER:-build-env}
 TD_BACKEND=${TD_BACKEND:-auto}   # auto | toolbox | podman | host
 TD_IMAGE=${TD_IMAGE:-}          # empty = autodetect local image
+TD_ENROLL=${TD_ENROLL:-1}       # 1 = a new slave gets the secret on first contact
 TD_WORKDIR=${TD_WORKDIR:-$HOME/.cache/toolbox-distcc/jobs}
 TD_STATE=${TD_STATE:-$HOME/.cache/toolbox-distcc/state}
 # CPU cap, in percent of the WHOLE machine (100 = no cap).
@@ -133,15 +134,15 @@ load_secret() {
     [ -n "$TD_SECRET" ] && { export TD_SECRET; return 0; }
     local f=$TD_CONFIG_DIR/secret
     [ -r "$f" ] && TD_SECRET=$(<"$f")
-    if [ -z "$TD_SECRET" ]; then
-        mkdir -p "$TD_CONFIG_DIR"
-        chmod 700 "$TD_CONFIG_DIR" 2>/dev/null
-        TD_SECRET=$(rand_hex 32)
-        ( umask 077; printf '%s\n' "$TD_SECRET" > "$f" )
-        log "no secret found, generated one in $f"
-        log "copy it to the master:  scp $f master:~/.config/toolbox-distcc/secret"
-    fi
     export TD_SECRET
+    return 0
+}
+
+save_secret() {
+    mkdir -p "$TD_CONFIG_DIR"
+    chmod 700 "$TD_CONFIG_DIR" 2>/dev/null
+    ( umask 077; printf '%s\n' "$TD_SECRET" > "$TD_CONFIG_DIR/secret" )
+    log "saved the master secret in $TD_CONFIG_DIR/secret"
 }
 
 # Re-exec inside the isolation backend when we are on the immutable host.
@@ -154,9 +155,15 @@ td_env_pairs() {
     for v in TD_NO_TOOLBOX TD_SECRET TD_MASTER TD_PORT TD_DISCOVER_PORT TD_CONTAINER \
         TD_WORKDIR TD_STATE TD_SLOTS TD_NICE TD_SOCAT TD_CPU TD_LIMIT_MODE \
         TD_DISTCC_PORT TD_ALLOW TD_PIDFILE TD_DISTCC_PIDFILE TD_MASTER_CANDIDATES \
-        TD_BACKEND TD_IMAGE; do
+        TD_BACKEND TD_IMAGE TD_ENROLL; do
         printf '%s\0' "$v=${!v:-}"
     done
+}
+
+toolbox_first_container() {
+    toolbox list -c 2>/dev/null | awk 'NR > 1 && NF {
+        if ($2 ~ /^[0-9a-f]+$/) print $3; else print $2
+    }' | head -1
 }
 
 container_image() {
@@ -174,6 +181,14 @@ container_image() {
 ensure_container() {
     [ "${TD_NO_TOOLBOX:-0}" = 1 ] && return 0
     in_container && return 0
+
+    # If the default container name is not there, use whatever toolbox has.
+    if command -v toolbox >/dev/null 2>&1 &&
+        ! toolbox list -c 2>/dev/null | grep -qw -- "$TD_CONTAINER"; then
+        local alt
+        alt=$(toolbox_first_container)
+        [ -n "$alt" ] && TD_CONTAINER=$alt
+    fi
 
     local backend=${TD_BACKEND:-auto}
     if [ "$backend" = auto ]; then
@@ -340,14 +355,7 @@ serve_jobs() {
 
 connect_and_serve() {
     local master=$1
-    local ts nonce auth host distcc workdir_b64
-    host=$(td_hostname)
-    distcc=$(distcc_running && echo 1 || echo 0)
-    workdir_b64=$(printf '%s' "$TD_WORKDIR" | base64 -w0)
-    ts=$(date +%s)
-    nonce=$(rand_hex 16)
-    auth=$(hmac "$(printf 'v1\nhello\n%s\n%s\n%s\n%s\n%s\n%s' \
-        "$ts" "$nonce" "$host" "$TD_SLOTS" "$distcc" "$workdir_b64")")
+    local ts nonce auth host distcc workdir_b64 line
 
     # NOTE: never put 2>/dev/null on this line: `exec` with redirections
     # applies them to the shell permanently, which would silence every log.
@@ -356,11 +364,38 @@ connect_and_serve() {
     local rc=$?
     exec 2>&9 9>&-
     [ "$rc" -eq 0 ] || return 1
+
+    # First contact: ask the master for the shared secret (LAN trust-on-first-use).
+    if [ -z "$TD_SECRET" ]; then
+        printf 'TD1 ENROLL v=%s host=%s ts=%s nonce=%s\n' \
+            "$TD_VERSION" "$(td_hostname)" "$(date +%s)" "$(rand_hex 16)" >&3
+        IFS= read -r -t 10 line <&3 || { exec 3<&-; return 1; }
+        case $line in
+            "TD1 ENROLLED "*)
+                TD_SECRET=${line#TD1 ENROLLED }
+                export TD_SECRET
+                save_secret
+                ;;
+            *)
+                log "enrollment refused: $line"
+                log "copy ~/.config/toolbox-distcc/secret from the master, or enable TD_ENROLL=1 there"
+                exec 3<&-; return 1
+                ;;
+        esac
+    fi
+
+    host=$(td_hostname)
+    distcc=$(distcc_running && echo 1 || echo 0)
+    workdir_b64=$(printf '%s' "$TD_WORKDIR" | base64 -w0)
+    ts=$(date +%s)
+    nonce=$(rand_hex 16)
+    auth=$(hmac "$(printf 'v1\nhello\n%s\n%s\n%s\n%s\n%s\n%s' \
+        "$ts" "$nonce" "$host" "$TD_SLOTS" "$distcc" "$workdir_b64")")
+
     printf 'TD1 HELLO v=%s host=%s slots=%s distcc=%s workdir=%s ts=%s nonce=%s auth=%s\n' \
         "$TD_VERSION" "$host" "$TD_SLOTS" "$distcc" \
         "$workdir_b64" "$ts" "$nonce" "$auth" >&3
 
-    local line
     IFS= read -r -t 10 line <&3 || { exec 3<&-; return 1; }
     case $line in
         "TD1 WELCOME"*) ;;
