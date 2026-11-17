@@ -29,6 +29,7 @@ VERSION=3.0.0
 TD_IMAGE=${TD_IMAGE:-localhost/recomp-farm:arch}
 TD_VOLUME=${TD_VOLUME:-recomp-farm-workspace}
 TD_WORKDIR=${TD_WORKDIR:-/workspace}
+TD_HOST_IP=${TD_HOST_IP:-}
 TD_CONFIG_DIR=${TD_CONFIG_DIR:-$TD_WORKDIR/.config}
 TD_CONFIG_FILE=${TD_CONFIG_FILE:-$TD_CONFIG_DIR/config.env}
 TD_SECRET_FILE=${TD_SECRET_FILE:-$TD_CONFIG_DIR/secret}
@@ -618,21 +619,25 @@ run_local() { # $1=cmd $2=cwd $3=timeout
 # internal commands (run inside the container via `podman exec`)
 internal_status() {
     load_secret
-    local list h port info hh ss pp vv uu rr
+    local list h addr port info hh ss pp vv uu rr lip
     list=$(ensure_slaves)
-    printf '%-20s %-12s %6s %6s %s %s\n' HOST USER SLOTS PORT VERSION ROLE
-    printf '%-20s %-12s %6s %6s %s %s\n' \
-        "$(td_hostname)" "$(td_user)" "$(slots_for)" "$TD_PORT" "$VERSION" "${TD_ROLE:-worker}"
+    lip=${TD_HOST_IP:-$(lan_ip 2>/dev/null)}
+    [ -n "$lip" ] || lip=-
+    printf '%-20s %-15s %-12s %6s %6s %-8s %s\n' HOST IP USER SLOTS PORT VERSION ROLE
+    printf '%-20s %-15s %-12s %6s %6s %-8s %s\n' \
+        "$(td_hostname)" "$lip" "$(td_user)" "$(slots_for)" "$TD_PORT" "$VERSION" "${TD_ROLE:-worker}"
     while IFS= read -r h; do
         [ -z "$h" ] && continue
         port=$TD_PORT
         case $h in *:*) port=${h##*:}; h=${h%:*};; esac
+        addr=$h
         if ! info=$(ping_remote "$h" "$port" 2>/dev/null); then
-            printf '%-20s %-12s %6s %6s %s\n' "$h" - - "$port" unreachable
+            printf '%-20s %-15s %-12s %6s %6s %-8s %s\n' "$h" "$addr" - - "$port" unreachable -
             continue
         fi
         read -r hh ss pp vv uu rr <<<"$info"
-        printf '%-20s %-12s %6s %6s %s %s\n' "$hh" "${uu:--}" "$ss" "$pp" "$vv" "${rr:--}"
+        printf '%-20s %-15s %-12s %6s %6s %-8s %s\n' \
+            "$hh" "$addr" "${uu:--}" "$ss" "$pp" "$vv" "${rr:--}"
     done <<<"$list"
     return 0
 }
@@ -1174,8 +1179,9 @@ cmd_up() {
             TD_USER=$(id -un 2>/dev/null || echo unknown)
         fi
     fi
+    TD_HOST_IP=${TD_HOST_IP:-$(lan_ip 2>/dev/null)}
     TD_EXCLUDE=${TD_EXCLUDE:-$(lan_ips)}
-    log "node identity: host=$TD_NAME user=$TD_USER"
+    log "node identity: host=$TD_NAME user=$TD_USER ip=${TD_HOST_IP:--}"
 
     command -v podman >/dev/null 2>&1 || die "podman not found"
     ensure_image
@@ -1223,6 +1229,7 @@ cmd_up() {
         -e TD_PORT="$TD_PORT" \
         -e TD_DISTCC_PORT="$TD_DISTCC_PORT" \
         -e TD_WORKDIR="$TD_WORKDIR" \
+        -e TD_HOST_IP="$TD_HOST_IP" \
         -e TD_CONFIG_DIR="$TD_CONFIG_DIR" \
         -e TD_CONFIG_FILE="$TD_CONFIG_FILE" \
         -e TD_SECRET_FILE="$TD_SECRET_FILE" \
