@@ -8,8 +8,10 @@ juegos. Un `master.sh` manda comandos a N `slave.sh` y devuelve los logs.
   sólo un volumen propio (`slave-workspace` / `master-workspace`).
 - Los slaves **no tienen internet**: nftables dentro del contenedor sólo deja
   salir a rangos RFC1918 (la LAN).
-- No usa SSH. Los slaves se conectan ellos hacia el master.
-- No hay lista fija de máquinas: las que estén corriendo `slave.sh` aparecen solas.
+- No usa SSH. El master **sale** a buscar a los slaves y les habla por TCP
+  (puerto 47824); los slaves sólo escuchan.
+- No hay lista fija de máquinas: el master escanea la LAN y las que estén
+  corriendo `slave.sh` aparecen solas (y quedan cacheadas).
 - El límite de CPU lo elegís vos al lanzar el script.
 
 > El repositorio se va a renombrar a **podman-distcc**. Los nombres internos
@@ -21,34 +23,34 @@ juegos. Un `master.sh` manda comandos a N `slave.sh` y devuelve los logs.
 
 ```
                  LAN (192.168.x.x)  —  nada sale a internet
-   ┌──────────────────────────────┐
-   │ master.sh  (podman, host net)│
-   │  TCP 47824  ← slaves         │
-   │  UDP 47823  ← discovery      │
-   └───────▲──────────▲───────────┘
-           │          │   conexiones SALIENTES (funcionan detrás de NAT)
-   ┌───────┴───┐  ┌───┴───────┐
-   │ slave.sh  │  │ slave.sh  │   ... N máquinas, las que sean
-   │ podman    │  │ podman    │
-   │ LAN-only  │  │ LAN-only  │
-   └───────────┘  └───────────┘
+   ┌────────────────────────────────┐
+   │ master.sh  (podman, host net)  │
+   │  TCP 47824  ──►  slaves        │   conexiones SALIENTES
+   └────────────────┬───────────────┘
+                    │  (funcionan detrás de NAT)
+   ┌────────────────┴───────────┐
+   │ slave.sh  (escucha 47824)  │  ... N máquinas, las que sean
+   │ podman, LAN-only           │
+   └────────────────────────────┘
 ```
 
-**Por qué al revés (el slave conecta al master):** el master corre en una VM de
-GNOME Boxes (red NAT). Desde la LAN no se puede entrar hacia adentro. Al revés
-sí: la VM sale, y el master contesta por el mismo socket. Cero port-forwarding
-en los slaves, cero reglas de firewall en los slaves.
+**Por qué al revés (el master sale hacia los slaves):** el master corre en una
+VM de GNOME Boxes con red NAT. Desde la LAN no se puede entrar hacia adentro, y
+en el host no se puede tocar el port-forwarding. Al revés sí: la VM sale a la
+LAN. Cero port-forwarding en el host, cero reglas de firewall en el master.
 
-El master mantiene un registro en memoria (archivos en
-`/workspace/.state/hub/conn/`) con todos los slaves conectados. Cuando uno se
-cae, se desregistra solo y reintenta con backoff (1s, 2s, 4s… hasta 30s).
+El master no necesita saber su propia IP ni pregunta nada: escanea la LAN
+(subredes detectadas + `192.168.0/1/2.0/24`), prueba `tcp/47824` con un
+handshake `TD1 PING` / `TD1 PONG` y guarda los aciertos en
+`/workspace/.config/slaves.cache`. Cada job abre una conexión nueva: no hay
+estado que se caiga ni reconexiones con backoff.
 
 ### Aislamiento
 
 | | slave | master |
 |---|---|---|
 | filesystem | sólo el volumen `podman-distcc-slave-workspace` en `/workspace` | sólo el volumen `podman-distcc-master-workspace` en `/workspace` |
-| red | `pasta` + nftables: sólo RFC1918 | `--network=host` (tiene que aceptar conexiones de la LAN) |
+| red | `pasta` + nftables: sólo RFC1918 | `--network=host` (sale a la LAN; no publica puertos) |
 | internet | **no** | no lo necesita, pero no está bloqueado |
 | usuario | rootless, `--userns=keep-id` | rootless, `--userns=keep-id` |
 
@@ -57,17 +59,18 @@ del host que ve el contenedor.
 
 ### Descubrimiento
 
-`slave.sh` busca al master, en este orden:
+El master encuentra slaves solo, sin preguntar ni hardcodear IPs:
 
-1. `TD_MASTER=ip` (variable de entorno o `--master ip`).
-2. El último master que funcionó (cacheado en `/workspace/.state/master`).
-3. `127.0.0.1` (master y slave en la misma máquina).
-4. `10.0.2.2` — el gateway de QEMU/GNOME Boxes, o sea **el host de la VM**.
-5. Broadcast `255.255.255.255` (funciona con red puenteada).
+1. `TD_SLAVES="ip[:puerto] ..."` o el archivo `/workspace/.config/slaves`
+   (una entrada por línea) — si están, se usan tal cual.
+2. `TD_SCAN="192.168.5.0/24 ..."` — subredes extra a escanear.
+3. Escaneo automático: subredes de las interfaces del contenedor +
+   `192.168.0/1/2.0/24`, en paralelo y con timeout corto.
+4. Los aciertos quedan en `slaves.cache` y se reintentan primero la próxima vez.
 
-El master responde a un `TD1 PING` por UDP con `TD1 PONG role=master`. El slave
-usa la dirección a la que le pegó, no la que el master cree tener: eso es lo que
-hace que funcione a través de NAT.
+El slave contesta `TD1 PONG <host> <slots> <puerto> <version>` a un `TD1 PING`.
+Si tu LAN no está en los rangos comunes, decilo una vez con `TD_SCAN` o
+`TD_SLAVES`; no hace falta tocar el código.
 
 ---
 
@@ -99,19 +102,25 @@ podman save localhost/podman-distcc:alpine | ssh slave podman load
 
 ```bash
 cd ~/podman-distcc
-./master.sh run -- 'uname -a'
+./master.sh status
 ```
 
 Nada más. Crea el volumen `podman-distcc-master-workspace`, genera el secreto en
-`/workspace/.config/secret`, levanta el hub en un contenedor persistente
-(`podman-distcc-master`) y ejecuta el comando adentro.
+`/workspace/.config/secret`, escanea la LAN y lista los slaves que encuentre.
+No hay contenedor persistente ni hub: cada invocación es un contenedor efímero
+que sale a hablar con los slaves.
 
-El hub queda vivo entre invocaciones, así que los slaves no se reconectan cada
-vez:
+Para forzar un escaneo nuevo (ignorando la caché):
 
 ```bash
-podman logs -f podman-distcc-master   # logs del hub
-./master.sh stop                      # apagarlo
+./master.sh discover
+```
+
+El secreto y la caché viven en el volumen, no en el host:
+
+```bash
+podman run --rm -v podman-distcc-master-workspace:/workspace:Z \
+    localhost/podman-distcc:alpine cat /workspace/.config/slaves.cache
 ```
 
 Si querés que el master vea tu árbol de trabajo (para `--sync` o `--local`),
@@ -129,15 +138,19 @@ cd ~/podman-distcc
 ```
 
 Crea el volumen `podman-distcc-slave-workspace`, aplica el firewall LAN-only,
-encuentra al master, se enrola solo y se queda esperando.
+se queda escuchando en `tcp/47824` y se enrola solo con el primer master que lo
+contacte (guarda el secreto).
 
 ---
 
 ## 3. Uso
 
 ```bash
-# ¿quién está conectado?
+# ¿quién está en la LAN? (usa la caché; si no hay, escanea)
 ./master.sh status
+
+# forzar un escaneo nuevo de la LAN
+./master.sh discover
 
 # correr algo en TODOS los slaves y traer los logs
 ./master.sh run -- 'uname -a; nproc'
@@ -147,6 +160,9 @@ encuentra al master, se enrola solo y se queda esperando.
 
 # incluir también esta máquina (el master) en el reparto
 ./master.sh 80 run --local -- make -j{slots}
+
+# ver el secreto compartido (para copiarlo a mano si hace falta)
+./master.sh secret
 
 # mandar el árbol de trabajo y correr ahí adentro
 TD_MOUNT=$PWD ./master.sh run --sync . -- 'ls -la; ./otomedius-recomp .'
@@ -177,7 +193,7 @@ TD_MOUNT=$PWD ./master.sh run --sync . -- 'ls -la; ./otomedius-recomp .'
 
 - `0` — todos los slaves terminaron con 0.
 - `1` — al menos uno falló (el log muestra `exit=N` por slave).
-- `2` — error de uso / no hay slaves / no arrancó el hub.
+- `2` — error de uso / no se encontraron slaves.
 
 Los logs van a **stdout**; los mensajes del master (`[master] ...`) a **stderr**.
 
@@ -249,8 +265,9 @@ TD_MOUNT=$PWD ./master.sh run --sync ../.work/oto --timeout 1200 -- '
 `distcc` reparte **un solo** `make` entre varias máquinas, archivo por archivo.
 Es la única forma de acelerar *una* compilación. Pero:
 
-- Necesita que el master **entre** a los slaves (puerto 3632). Con los slaves en
-  `pasta` eso no funciona sin publicar el puerto (`-p 3632:3632`).
+- Necesita llegar al `distccd` de cada slave (puerto 3632). Como el master ya
+  sale hacia los slaves, alcanza con publicar `-p 3632:3632` en el slave
+  (`./slave.sh --distccd`).
 - Todos los nodos necesitan **el mismo compilador y la misma libc**. Alpine
   (musl) y Fedora (glibc) no son intercambiables: un `.o` compilado en Alpine no
   linkea contra glibc.
@@ -273,42 +290,31 @@ Para levantar distccd en un slave: `./slave.sh --distccd`.
 
 ### El master está en una VM de GNOME Boxes (NAT)
 
-Los slaves de la LAN **no pueden** entrar a una VM NAT. Dos soluciones:
+Los slaves de la LAN **no pueden** entrar a una VM NAT. Por eso el diseño está
+invertido: el master sale a la LAN y abre él las conexiones. No hace falta
+port-forwarding en el host ni tocar la VM.
 
-**A. Port forwarding (recomendada).** En el host de la VM:
-
-```bash
-virsh edit <nombre-de-la-vm>
-```
-
-y dentro de `<interface type='user'>` agregar:
-
-```xml
-<portForward>
-  <range start='47824' to='47824'/>
-  <range start='47823' to='47823'/>
-</portForward>
-```
-
-Después, en cada slave: `TD_MASTER=<ip-del-host-de-la-VM> ./slave.sh`.
-
-**B. Red puenteada.** Cambiar la interfaz de la VM a `type='bridge'`. La VM pasa
-a tener IP de la LAN y el broadcast de descubrimiento funciona solo.
+Si igual querés que la VM tenga IP de LAN, podés cambiar la interfaz a
+`type='bridge'` desde GNOME Boxes; el master sigue funcionando igual, porque
+nunca espera conexiones entrantes.
 
 ### Firewall
 
-Sólo en el **master** (los slaves no reciben conexiones):
+Sólo en cada **slave** (es el único que recibe conexiones):
 
 ```bash
-sudo firewall-cmd --add-port=47824/tcp --add-port=47823/udp --permanent
+sudo firewall-cmd --add-port=47824/tcp --permanent
 sudo firewall-cmd --reload
 ```
+
+En el master no hay nada que abrir. Si el firewall del slave usa otra zona,
+abrí `47824/tcp` en la zona de la LAN.
 
 ### Verificar
 
 ```bash
-./master.sh status          # lista los slaves conectados
-ss -ltnp | grep 47824       # el hub escuchando
+./master.sh status          # escanea y lista los slaves
+ss -ltnp | grep 47824       # en el slave: el listener
 ```
 
 ---
@@ -334,40 +340,47 @@ ss -ltnp | grep 47824       # el hub escuchando
 |---|---|
 | El build de la imagen falla | Esa máquina no tiene internet. Construila en otra y pasala con `podman save ... \| podman load`, o corré `podman build -t localhost/podman-distcc:alpine -f Containerfile .` a mano. |
 | `could not install the LAN-only firewall` | El contenedor necesita `--cap-add=NET_ADMIN` (ya está en el script). Si tu podman no lo permite, `TD_LAN_ONLY=0`. |
-| `no slaves connected after 15s` | El slave no encuentra al master. Probá `TD_MASTER=<ip> ./slave.sh` y revisá el firewall del master. |
+| `no slaves found` | El master no ve el puerto 47824. Revisá el firewall del slave y probá `TD_SLAVES=<ip> ./master.sh status` o `TD_SCAN="192.168.5.0/24" ./master.sh discover`. |
 | `master rejected us: TD1 ERR bad auth` | Secretos distintos. Borrá `/workspace/.config/secret` en el slave y reiniciá (se re-enrola). |
 | `TD1 ERR clock skew` | Relojes desincronizados más de 5 min. `timedatectl set-ntp true`. |
 | El job dice `working directory does not exist` | Usaste `--cwd` con una ruta que no existe en el slave. Usá `--sync`. |
 | `exit=124` | Timeout. Subí `--timeout`. |
-| El hub no arranca | `/workspace/.state/hub.log` dentro del volumen del master. |
+| El escaneo no encuentra nada | LAN en un rango raro: pasá `TD_SCAN="10.0.0.0/24"` o `TD_SLAVES="ip ..."`. |
 
 ---
 
 ## 10. Tests
 
-No necesitan podman ni una segunda máquina: usan un `socat` de mentira
-(`tests/fake-socat.py`) y levantan un hub + dos slaves en localhost.
+La suite vieja (`tests/run-tests.sh`) todavía apunta a la arquitectura anterior
+(hub + discovery UDP) y **no** corre contra este diseño. Hay que reescribirla
+para el protocolo nuevo:
+
+- levantar un slave falso en `127.0.0.1:47924` (python, sin podman);
+- correr `master.sh` con `TD_NO_CONTAINER=1 TD_SLAVES=127.0.0.1:47924`;
+- probar `status`, `run`, `build`, `distcc-env` y el rechazo de auth inválida.
+
+Mientras tanto, el smoke test manual que se usó en desarrollo:
 
 ```bash
-./tests/run-tests.sh
+python3 tests/fake-slave.py 47924 &
+TD_NO_CONTAINER=1 TD_CONFIG_DIR=/tmp/tdcfg \
+  TD_SLAVES=127.0.0.1:47924 TD_PORT=47924 ./master.sh status
 ```
-
-Cubre: registro de slaves, fan-out, propagación de exit codes, sync con hash,
-rechazo de secretos inválidos, límite de CPU y enrolamiento automático.
 
 ---
 
 ## 11. Archivos
 
 ```
-master.sh              hub + CLI
-slave.sh               worker
+master.sh              master: escaneo de LAN + protocolo + CLI
+slave.sh               worker: escucha en tcp/47824, enrola y ejecuta
 Containerfile          imagen Alpine latest (podman rootless)
 config.example.env     plantilla de configuración (opcional)
-tests/                 suite end-to-end con socat falso
+tests/                 suite end-to-end (pendiente de reescribir)
 ```
 
 **No hay nada que configurar.** El archivo `/workspace/.config/config.env` es
-opcional y sólo sirve para casos raros: master detrás de NAT (`TD_MASTER`),
-desactivar el enrolamiento (`TD_ENROLL=0`), desactivar el firewall LAN-only
-(`TD_LAN_ONLY=0`) o cambiar puertos. Ver `config.example.env`.
+opcional y sólo sirve para casos raros: subredes de escaneo no estándar
+(`TD_SCAN`), slaves fijos (`TD_SLAVES`), desactivar el enrolamiento
+(`TD_ENROLL=0`), desactivar el firewall LAN-only (`TD_LAN_ONLY=0`) o cambiar
+puertos. Ver `config.example.env`.
