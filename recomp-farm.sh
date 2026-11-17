@@ -1204,6 +1204,7 @@ cmd_up() {
     log "starting $role container '$TD_CONTAINER_NAME' (image $TD_IMAGE, volume $TD_VOLUME)"
     podman run -d --rm --replace \
         --name "$TD_CONTAINER_NAME" \
+        --hostname "$TD_NAME" \
         "${net[@]}" \
         --userns=keep-id \
         --security-opt label=disable \

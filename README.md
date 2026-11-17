@@ -34,8 +34,10 @@ externos (por ejemplo `tools/farm.py`) pueden mandarle un shard a
 
 Cada `up` genera un **host y un usuario random** para el nodo (`e240`,
 `b650`, `f220`): es la identidad que ves en `status`, en el `TD1 PONG` y en
-`{host}`/`{user}`. No cambia el UID real del proceso (sigue siendo el usuario
-del host por `--userns=keep-id`); es una etiqueta para no filtrar el host.
+`{host}`/`{user}`. El hostname real del contenedor también se setea con
+`--hostname "$TD_NAME"`. El usuario sigue siendo el UID del host por
+`--userns=keep-id` (necesario para escribir el volumen), pero `TD_USER` es
+solo una etiqueta y ya no expone el nombre real.
 `TD_RANDOM_NAMES=0` vuelve a `hostname`/`id -un`; `--name NOMBRE` y
 `TD_USER=USUARIO` fijan la identidad a mano.
 
