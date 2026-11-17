@@ -393,6 +393,21 @@ curl -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
 
 No hay endpoints para `up`/`down`/`secret`/`join`.
 
+### Compiladores (el script es agnóstico)
+
+`recomp-farm.sh` **no elige compilador**: ejecuta el comando que le pases dentro
+de la imagen. La imagen Arch trae **zig 0.17.1**, **gcc/g++**, `make`, `cmake`
+y `distcc`.
+
+- `build` (pensado para `make`) usa por defecto `TD_CC="distcc gcc"` y
+  `TD_CXX="distcc g++"`; se cambia con `TD_CC`/`TD_CXX` (entorno o
+  `config.env`).
+- Para **zig**: `run -- 'zig build'` / `zig cc ...`, o `make CC="zig cc"`.
+- **zig distribuido**: `distcc` no intercepta `zig cc`; se reparte con shards
+  (`farm.py` + `build-farm.sh`) en cada worker, no con `build`/distcc.
+- Para que los objetos sean idénticos, todos los nodos tienen que usar la
+  misma imagen y la misma versión del compilador. El script no lo verifica.
+
 ### Códigos de salida
 
 - `0` — todos los slaves terminaron con 0.
