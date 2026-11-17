@@ -146,6 +146,9 @@ contacte (guarda el secreto).
 ## 3. Uso
 
 ```bash
+# sin argumentos = status (escanear la LAN y listar)
+./master.sh
+
 # ¿quién está en la LAN? (usa la caché; si no hay, escanea)
 ./master.sh status
 

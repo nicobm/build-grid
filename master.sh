@@ -571,6 +571,9 @@ It never needs its own IP and never asks for one.
   ./master.sh distcc-env              print DISTCC_HOSTS for the slaves
   ./master.sh secret                  print the shared secret
 
+  ./master.sh                         same as `status` (default action)
+  ./master.sh 80                      same, and cap this machine at 80% for --local
+
 Slaves are found automatically: the master scans the LAN on tcp/47824 and
 caches what it finds. If your LAN is not a common 192.168.x range, or the
 slaves use another port, say so once:
@@ -600,7 +603,7 @@ EOF
 # main
 CPU_FROM_CLI=0
 case ${1:-} in
-    ''|-h|--help|help) usage; exit 0;;
+    -h|--help|help) usage; exit 0;;
     [1-9]|[1-9][0-9]|100) TD_CPU=$1; CPU_FROM_CLI=1; shift;;
     *[!0-9]*) ;;
 esac
