@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# recomp-farm.sh - one script, one background container per machine.
+# build-grid.sh - one script, one background container per machine.
 #
 # Every machine runs the same script.  The role is detected from the network:
 #
@@ -9,12 +9,12 @@
 #
 # The container is persistent and managed manually:
 #
-#   ./recomp-farm.sh up          # start the daemon in the background
-#   ./recomp-farm.sh status      # what workers are alive
-#   ./recomp-farm.sh build -- make -j{total_slots}
-#   ./recomp-farm.sh run -- 'uname -a'
-#   ./recomp-farm.sh down        # stop it
-#   podman ps -a                 # it is called recomp-farm
+#   ./build-grid.sh up          # start the daemon in the background
+#   ./build-grid.sh status      # what workers are alive
+#   ./build-grid.sh build -- make -j{total_slots}
+#   ./build-grid.sh run -- 'uname -a'
+#   ./build-grid.sh down        # stop it
+#   podman ps -a                 # it is called build-grid
 #
 # The host script is a thin client: every command runs inside the container
 # with `podman exec`, so the toolchain and the volume are always the same.
@@ -26,8 +26,8 @@ VERSION=3.0.0
 
 # ---------------------------------------------------------------------------
 # configuration (all overridable by environment or --flags)
-TD_IMAGE=${TD_IMAGE:-localhost/recomp-farm:arch}
-TD_VOLUME=${TD_VOLUME:-recomp-farm-workspace}
+TD_IMAGE=${TD_IMAGE:-localhost/build-grid:arch}
+TD_VOLUME=${TD_VOLUME:-build-grid-workspace}
 TD_WORKDIR=${TD_WORKDIR:-/workspace}
 TD_HOST_IP=${TD_HOST_IP:-}
 TD_CONFIG_DIR=${TD_CONFIG_DIR:-$TD_WORKDIR/.config}
@@ -54,7 +54,7 @@ TD_EXCLUDE=${TD_EXCLUDE:-}
 TD_ROLE=${TD_ROLE:-auto}
 TD_NAME=${TD_NAME:-}
 TD_USER=${TD_USER:-}
-TD_CONTAINER_NAME=${TD_CONTAINER_NAME:-recomp-farm}
+TD_CONTAINER_NAME=${TD_CONTAINER_NAME:-build-grid}
 TD_IN_CONTAINER=${TD_IN_CONTAINER:-0}
 TD_QUIET=${TD_QUIET:-0}
 TD_CC=${TD_CC:-distcc gcc}
@@ -1223,7 +1223,7 @@ cmd_up() {
         --security-opt no-new-privileges \
         "${cpus[@]}" \
         -v "$TD_VOLUME:$TD_WORKDIR:Z" \
-        -v "$SELF:/opt/recomp-farm/recomp-farm.sh:ro,Z" \
+        -v "$SELF:/opt/build-grid/build-grid.sh:ro,Z" \
         -w "$TD_WORKDIR" \
         -e HOME="$TD_WORKDIR" \
         -e TD_IN_CONTAINER=1 \
@@ -1260,7 +1260,7 @@ cmd_up() {
         -e TD_VOLUME="$TD_VOLUME" \
         -e TD_SELF="$SELF" \
         -e TD_VERSION="$VERSION" \
-        "$TD_IMAGE" bash /opt/recomp-farm/recomp-farm.sh --daemon >/dev/null ||
+        "$TD_IMAGE" bash /opt/build-grid/build-grid.sh --daemon >/dev/null ||
         die "podman run failed"
 
     log "container started; waiting for readiness"
@@ -1283,22 +1283,22 @@ cmd_down() {
 
 cmd_status() {
     require_running
-    podman exec "$TD_CONTAINER_NAME" bash /opt/recomp-farm/recomp-farm.sh --internal status
+    podman exec "$TD_CONTAINER_NAME" bash /opt/build-grid/build-grid.sh --internal status
 }
 
 cmd_scan() {
     require_running
-    podman exec "$TD_CONTAINER_NAME" bash /opt/recomp-farm/recomp-farm.sh --internal scan
+    podman exec "$TD_CONTAINER_NAME" bash /opt/build-grid/build-grid.sh --internal scan
 }
 
 cmd_env() {
     require_running
-    podman exec "$TD_CONTAINER_NAME" bash /opt/recomp-farm/recomp-farm.sh --internal env
+    podman exec "$TD_CONTAINER_NAME" bash /opt/build-grid/build-grid.sh --internal env
 }
 
 cmd_secret() {
     require_running
-    podman exec "$TD_CONTAINER_NAME" bash /opt/recomp-farm/recomp-farm.sh --internal secret
+    podman exec "$TD_CONTAINER_NAME" bash /opt/build-grid/build-grid.sh --internal secret
 }
 
 cmd_join() {
@@ -1307,7 +1307,7 @@ cmd_join() {
     if [ -z "$s" ]; then IFS= read -r s; fi
     [ -n "$s" ] || die "usage: $0 join <secret>"
     printf '%s\n' "$s" |
-        podman exec -i "$TD_CONTAINER_NAME" bash /opt/recomp-farm/recomp-farm.sh --internal join
+        podman exec -i "$TD_CONTAINER_NAME" bash /opt/build-grid/build-grid.sh --internal join
 }
 
 cmd_logs() {
@@ -1344,7 +1344,7 @@ cmd_serve() {
     [ -n "$token" ] && args+=(--token "$token")
     [ -n "$token_file" ] && args+=(--token-file "$token_file")
     export TD_VOLUME
-    log "serving recomp-farm on $listen (Ctrl-C to stop)"
+    log "serving build-grid on $listen (Ctrl-C to stop)"
     exec python3 "$fd" "${args[@]}"
 }
 
@@ -1379,7 +1379,7 @@ cmd_sync() {
     local -a iargs=(--internal sync --sync-name "$sync_name" --timeout "$timeout_s")
     [ -n "$hosts" ] && iargs+=(--hosts "$hosts")
     [ "$quiet" = 1 ] && iargs+=(--quiet)
-    podman exec -i "$TD_CONTAINER_NAME" bash /opt/recomp-farm/recomp-farm.sh "${iargs[@]}" -- <"$tarf"
+    podman exec -i "$TD_CONTAINER_NAME" bash /opt/build-grid/build-grid.sh "${iargs[@]}" -- <"$tarf"
     local rc=$?
     [ "$owned" = 1 ] && rm -f "$tarf"
     return "$rc"
@@ -1429,7 +1429,7 @@ _cmd_fanout() { # $1=run|build
         [ -f "$sync_tar" ] || die "--sync-tar: no such file: $sync_tar"
         [ -n "$sync_name" ] || sync_name=kit
         iargs+=(--sync-name "$sync_name")
-        podman exec -i "$TD_CONTAINER_NAME" bash /opt/recomp-farm/recomp-farm.sh "${iargs[@]}" -- "$cmd" <"$sync_tar"
+        podman exec -i "$TD_CONTAINER_NAME" bash /opt/build-grid/build-grid.sh "${iargs[@]}" -- "$cmd" <"$sync_tar"
         return $?
     fi
     if [ -n "$sync_src" ]; then
@@ -1442,12 +1442,12 @@ _cmd_fanout() { # $1=run|build
         # Deterministic gzip tar: same content/mtimes -> same sha, so the
         # worker HAVE/NEED cache actually hits on the next run.
         tar_kit "$sync_src" "$tarf" || { rm -f "$tarf"; die "could not tar $sync_src"; }
-        podman exec -i "$TD_CONTAINER_NAME" bash /opt/recomp-farm/recomp-farm.sh "${iargs[@]}" -- "$cmd" <"$tarf"
+        podman exec -i "$TD_CONTAINER_NAME" bash /opt/build-grid/build-grid.sh "${iargs[@]}" -- "$cmd" <"$tarf"
         local rc=$?
         rm -f "$tarf"
         return "$rc"
     fi
-    podman exec "$TD_CONTAINER_NAME" bash /opt/recomp-farm/recomp-farm.sh "${iargs[@]}" -- "$cmd"
+    podman exec "$TD_CONTAINER_NAME" bash /opt/build-grid/build-grid.sh "${iargs[@]}" -- "$cmd"
 }
 
 cmd_run() { _cmd_fanout run "$@"; }
@@ -1456,33 +1456,33 @@ cmd_build() { _cmd_fanout build "$@"; }
 # ---------------------------------------------------------------------------
 usage() {
     cat >&2 <<'EOF'
-recomp-farm.sh - one script, one background container per machine.
+build-grid.sh - one script, one background container per machine.
 
 The role is detected from the network (GNOME Boxes NAT = master); override
 with --master or --worker.  With no arguments it starts the daemon.
 
-  ./recomp-farm.sh [--cpu N]            # same as: up [--cpu N]
-  ./recomp-farm.sh up [--master|--worker] [--cpu N] [--name NAME]
+  ./build-grid.sh [--cpu N]            # same as: up [--cpu N]
+  ./build-grid.sh up [--master|--worker] [--cpu N] [--name NAME]
                       [--scan "CIDR ..."] [--port N] [--distcc-port N]
                       [--no-lan-only] [--quiet]
-  ./recomp-farm.sh down
-  ./recomp-farm.sh status
-  ./recomp-farm.sh scan
-  ./recomp-farm.sh env
-  ./recomp-farm.sh build [--sync DIR|--no-sync] [--cwd DIR] [--hosts LIST]
+  ./build-grid.sh down
+  ./build-grid.sh status
+  ./build-grid.sh scan
+  ./build-grid.sh env
+  ./build-grid.sh build [--sync DIR|--no-sync] [--cwd DIR] [--hosts LIST]
                          [--timeout SEC] [--quiet] -- <command>
-  ./recomp-farm.sh run   [--sync DIR | --kit SHA] [--cwd DIR] [--local]
+  ./build-grid.sh run   [--sync DIR | --kit SHA] [--cwd DIR] [--local]
                          [--hosts LIST] [--timeout SEC] [--quiet] -- <command>
-  ./recomp-farm.sh sync DIR [--hosts LIST] [--timeout SEC] [--quiet]
-  ./recomp-farm.sh id
-  ./recomp-farm.sh logs [LINES]
-  ./recomp-farm.sh serve [--listen HOST:PORT] [--token T | --token-file F]
+  ./build-grid.sh sync DIR [--hosts LIST] [--timeout SEC] [--quiet]
+  ./build-grid.sh id
+  ./build-grid.sh logs [LINES]
+  ./build-grid.sh serve [--listen HOST:PORT] [--token T | --token-file F]
                          [--max-timeout SEC]
-  ./recomp-farm.sh secret
-  ./recomp-farm.sh join <secret>
-  ./recomp-farm.sh ps
+  ./build-grid.sh secret
+  ./build-grid.sh join <secret>
+  ./build-grid.sh ps
 
-The container is named "recomp-farm" and is visible with `podman ps -a`.
+The container is named "build-grid" and is visible with `podman ps -a`.
 `build` syncs the current directory by default; `run` does not.
 
 Placeholders in <command>:
@@ -1493,13 +1493,13 @@ Placeholders in <command>:
   {user}         user running the node
 
 Examples:
-  ./recomp-farm.sh up
-  ./recomp-farm.sh status
-  ./recomp-farm.sh build -- make -j{total_slots}
-  ./recomp-farm.sh sync ./kit            # sube el kit, imprime el sha256
-  ./recomp-farm.sh run --kit <sha> -- 'sh build.sh'
-  ./recomp-farm.sh run -- 'uname -a; nproc'
-  ./recomp-farm.sh run --local -- 'uname -a'
+  ./build-grid.sh up
+  ./build-grid.sh status
+  ./build-grid.sh build -- make -j{total_slots}
+  ./build-grid.sh sync ./kit            # sube el kit, imprime el sha256
+  ./build-grid.sh run --kit <sha> -- 'sh build.sh'
+  ./build-grid.sh run -- 'uname -a; nproc'
+  ./build-grid.sh run --local -- 'uname -a'
 EOF
 }
 
