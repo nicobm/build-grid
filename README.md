@@ -95,9 +95,65 @@ El master encuentra slaves solo, sin preguntar ni hardcodear IPs:
    `192.168.0/1/2.0/24`, en paralelo y con timeout corto.
 4. Los aciertos quedan en `slaves.cache` y se reintentan primero la próxima vez.
 
-El slave contesta `TD1 PONG <host> <slots> <puerto> <version>` a un `TD1 PING`.
+El slave contesta
+`TD1 PONG <host> <slots> <puerto> <version> <user> <role>` a un `TD1 PING`.
 Si tu LAN no está en los rangos comunes, decilo una vez con `TD_SCAN` o
 `TD_SLAVES`; no hace falta tocar el código.
+
+### Protocolo TD1 (v3)
+
+Un job por conexión TCP a `47824`. El master **no escucha**; sólo los workers.
+
+```
+TD1 PING <nonce>\n
+    -> TD1 PONG <host> <slots> <port> <version> <user> <role>\n   (sin auth)
+
+TD1 ENROLL <secreto>\n
+    -> TD1 OK\n
+       TD1 ERR bad secret | not enrolled\n
+
+TD1 JOB <nonce> <ts> <auth> <id> <tmo> <b64cwd> <cmdlen> <syncsize> <synchash>\n
+    <cmd: cmdlen bytes><tar: syncsize bytes>
+    -> TD1 NEEDSECRET\n          (sólo si el worker no tiene secreto guardado)
+       TD1 SECRET <secreto>\n
+    -> TD1 OK <nonce> <ts> <auth>\n
+       <stdout+stderr del job>
+       TD1 DONE <nonce> <rc>\n
+```
+
+`auth = HMAC-SHA256(secreto, S)`, con `S` en líneas y **sin newline final**:
+
+```
+v1
+job
+<nonce>
+<ts>
+<id>
+<tmo>
+<b64cwd>
+<cmdlen>
+<syncsize>
+<synchash>
+```
+
+Reglas que hay que respetar si escribís un cliente:
+
+- **Ningún campo de la cabecera puede ir vacío.** El worker la parsea con
+  `read`, que colapsa espacios: un `b64cwd` vacío corre todos los campos.
+  `b64cwd` es `base64` del cwd, sin saltos de línea.
+- `synchash` es el **sha256 del tar** y el worker lo usa como nombre del
+  directorio `jobs/<synchash>` (el nombre del campo es engañoso). Sin sync va
+  vacío, pero es el último campo, así que no corre a los anteriores.
+- Con `syncsize > 0` el worker ignora `b64cwd`, extrae el tar en
+  `jobs/<synchash>` y usa ese directorio. El master manda el tar
+  **comprimido con gzip**; GNU tar lo detecta solo al extraer, así que un
+  cliente que mande tar plano sigue funcionando.
+- `{dir}` lo reemplaza el **worker** con su rundir real. En `run` remoto el
+  master manda `{dir}` sin tocar; en `build` el comando corre localmente y
+  `{dir}` es el cwd del master.
+- `TD1 PING` no está autenticado: cualquiera en la LAN puede enumerar host,
+  usuario, slots y versión. Cualquiera con el **secreto** puede mandar jobs;
+  el HMAC autentica el secreto, no la identidad del master.
 
 ---
 
@@ -226,7 +282,8 @@ TD_MOUNT=$PWD ./master.sh run --sync . -- 'ls -la; ./otomedius-recomp .'
 ### Opciones de `run` / `build`
 
 ```
---sync DIR      espeja DIR a cada slave antes de correr; {dir} apunta a la copia
+--sync DIR      espeja DIR a cada worker antes de correr; {dir} apunta a la copia
+                (avisa si el tar supera TD_SYNC_WARN_MB, default 64 MiB)
 --cwd DIR       directorio de trabajo en el slave (default: {dir} o /workspace)
 --hosts LISTA   sólo esos slaves (nombre o id, separados por coma)
 --local         correr también en esta máquina
@@ -401,21 +458,36 @@ ss -ltnp | grep 47824       # en el slave: el listener
 
 ## 10. Tests
 
-La suite vieja (`tests/run-tests.sh`) todavía apunta a la arquitectura anterior
-(hub + discovery UDP) y **no** corre contra este diseño. Hay que reescribirla
-para el protocolo nuevo:
+La suite vieja (`tests/run-tests.sh`) apunta a la arquitectura anterior
+(hub + discovery UDP) y ya no corre. El worker falso
+(`tests/fake-slave.py`) sí habla TD1 v3: valida HMAC, entiende `sync` y
+reemplaza `{dir}`.
 
-- levantar un slave falso en `127.0.0.1:47924` (python, sin podman);
-- correr `master.sh` con `TD_NO_CONTAINER=1 TD_SLAVES=127.0.0.1:47924`;
-- probar `status`, `run`, `build`, `distcc-env` y el rechazo de auth inválida.
-
-Mientras tanto, el smoke test manual que se usó en desarrollo:
+Smoke test sin podman (el master y el worker en `127.0.0.1`):
 
 ```bash
-python3 tests/fake-slave.py 47924 &
-TD_NO_CONTAINER=1 TD_CONFIG_DIR=/tmp/tdcfg \
-  TD_SLAVES=127.0.0.1:47924 TD_PORT=47924 ./master.sh status
+mkdir -p /tmp/td/{cfg,work}
+openssl rand -hex 32 > /tmp/td/cfg/secret
+
+python3 tests/fake-slave.py 47924 \
+    --secret-file /tmp/td/cfg/secret --workdir /tmp/td/work &
+
+TD_CONFIG_DIR=/tmp/td/cfg TD_SECRET_FILE=/tmp/td/cfg/secret \
+TD_WORKDIR=/tmp/td/work TD_SLAVES=127.0.0.1:47924 TD_PORT=47924 \
+    bash recomp-farm.sh --internal run --timeout 10 -- 'echo hello; pwd'
+
+# con sync (tar comprimido):
+mkdir -p /tmp/td/kit && echo hola > /tmp/td/kit/hello.txt
+( cd /tmp/td/kit && tar -czf - . ) | \
+TD_CONFIG_DIR=/tmp/td/cfg TD_SECRET_FILE=/tmp/td/cfg/secret \
+TD_WORKDIR=/tmp/td/work TD_SLAVES=127.0.0.1:47924 TD_PORT=47924 \
+    bash recomp-farm.sh --internal run --sync-name kit --timeout 10 -- \
+    'pwd; cat hello.txt'
 ```
+
+`--internal` es la misma ruta que usa el contenedor; sirve para probar el
+protocolo sin podman. El cliente oficial de la granja (`tools/farm.py`, del
+repo `otomedius-recomp`) implementa la misma v3.
 
 ---
 

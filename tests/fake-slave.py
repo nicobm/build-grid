@@ -1,86 +1,164 @@
 #!/usr/bin/env python3
-"""Minimal fake slave for smoke-testing master.sh without podman.
+"""Fake TD1 v3 worker: test recomp-farm without podman or extra machines.
 
-It speaks just enough of the TD1 protocol:
+It implements the wire protocol of `handle_worker` (PING, ENROLL, JOB),
+verifies the HMAC, honors `--sync` tars and `{dir}`, and streams the job
+output back.  The master side can be tested directly with `--internal`:
 
-  TD1 PING <nonce>                     -> TD1 PONG <host> <slots> <port> <ver> <user>
-  TD1 JOB <nonce> <ts> <auth> <id> <tmo> <b64cwd> <cmdlen> <syncsize> <hash>
-                                       -> TD1 OK <nonce> <ts> <auth>
-                                          <command output>
-                                          TD1 DONE <nonce> <rc>
+  mkdir -p /tmp/td/{cfg,work}
+  openssl rand -hex 32 > /tmp/td/cfg/secret
+  python3 tests/fake-slave.py 47924 \
+      --secret-file /tmp/td/cfg/secret --workdir /tmp/td/work &
+  TD_CONFIG_DIR=/tmp/td/cfg TD_SECRET_FILE=/tmp/td/cfg/secret \
+  TD_WORKDIR=/tmp/td/work TD_SLAVES=127.0.0.1:47924 TD_PORT=47924 \
+      bash recomp-farm.sh --internal run --timeout 10 -- 'echo hello; pwd'
 
 Usage:
-  python3 tests/fake-slave.py 47924 [--host fakeslave] [--slots 8]
-
-Then, in another shell:
-  TD_NO_CONTAINER=1 TD_CONFIG_DIR=/tmp/tdcfg \
-      TD_SLAVES=127.0.0.1:47924 TD_PORT=47924 ./master.sh status
+  python3 tests/fake-slave.py [PORT] [--host H] [--slots N] [--user U]
+                              [--secret-file FILE] [--workdir DIR]
 """
+import argparse
 import base64
+import hashlib
+import hmac
+import io
 import os
 import socket
 import subprocess
 import sys
+import tarfile
 import threading
+import time
 
+VERSION = "3.0.0"
 HOST = "fakeslave"
 SLOTS = 8
-VERSION = "2.0.0"
 USER = "fakeuser"
+ROLE = "worker"
 
 
-def handle(conn, port):
+def hmac_hex(secret, data):
+    return hmac.new(secret.encode(), data.encode(), hashlib.sha256).hexdigest()
+
+
+def read_exact(rfile, n):
+    buf = b""
+    while len(buf) < n:
+        chunk = rfile.read(n - len(buf))
+        if not chunk:
+            break
+        buf += chunk
+    return buf
+
+
+def handle(conn, addr, port, cfg):
+    rfile = conn.makefile("rb")
     try:
-        conn.settimeout(30)
-        data = b""
-        while b"\n" not in data:
-            chunk = conn.recv(4096)
-            if not chunk:
-                return
-            data += chunk
-        line, _, rest = data.partition(b"\n")
-        text = line.decode("utf-8", "replace").strip()
+        conn.settimeout(120)
+        line = rfile.readline()
+        if not line:
+            return
+        text = line.decode("utf-8", "replace").rstrip("\n")
 
         if text.startswith("TD1 PING "):
             conn.sendall(
-                ("TD1 PONG %s %s %s %s %s\n" % (HOST, SLOTS, port, VERSION, USER)).encode()
+                ("TD1 PONG %s %s %s %s %s %s\n"
+                 % (cfg.host, cfg.slots, port, VERSION, cfg.user, ROLE)).encode()
             )
+            return
+
+        if text.startswith("TD1 ENROLL "):
+            secret = text[len("TD1 ENROLL "):]
+            if cfg.secret and cfg.secret != secret:
+                conn.sendall(b"TD1 ERR bad secret\n")
+                return
+            cfg.secret = secret
+            conn.sendall(b"TD1 OK\n")
             return
 
         if not text.startswith("TD1 JOB "):
             conn.sendall(b"TD1 ERR bad request\n")
             return
 
-        parts = text.split(" ")
-        # TD1 JOB nonce ts auth id tmo b64cwd cmdlen syncsize hash
-        nonce, _ts, _auth, _id, tmo, _b64cwd, cmdlen, syncsize = (
-            parts[2], parts[3], parts[4], parts[5], parts[6],
-            parts[7], parts[8], parts[9],
-        )
-        cmdlen = int(cmdlen)
-        syncsize = int(syncsize)
+        # TD1 JOB nonce ts auth id tmo b64cwd cmdlen syncsize synchash
+        parts = text[len("TD1 JOB "):].split(" ")
+        if len(parts) < 9:
+            conn.sendall(b"TD1 ERR bad header\n")
+            return
+        nonce, _ts, auth, job_id, tmo, b64cwd, cmdlen, syncsize, synchash = parts[:9]
+        try:
+            tmo = max(1, int(tmo))
+            cmdlen = int(cmdlen)
+            syncsize = int(syncsize)
+        except ValueError:
+            conn.sendall(b"TD1 ERR bad header\n")
+            return
 
-        buf = rest
-        while len(buf) < cmdlen + syncsize:
-            chunk = conn.recv(4096)
-            if not chunk:
-                break
-            buf += chunk
-        cmd = buf[:cmdlen].decode("utf-8", "replace")
+        cmd = read_exact(rfile, cmdlen)
+        tar = read_exact(rfile, syncsize) if syncsize > 0 else b""
+        if len(cmd) != cmdlen or len(tar) != syncsize:
+            conn.sendall(b"TD1 ERR short payload\n")
+            return
 
-        conn.sendall(("TD1 OK %s 0 0\n" % nonce).encode())
+        if not cfg.secret:
+            conn.sendall(b"TD1 NEEDSECRET\n")
+            line = rfile.readline()
+            if not line.startswith(b"TD1 SECRET "):
+                conn.sendall(b"TD1 ERR expected secret\n")
+                return
+            cfg.secret = line[len(b"TD1 SECRET "):].decode().rstrip("\n")
+
+        data = "\n".join([
+            "v1", "job", nonce, _ts, job_id, str(tmo), b64cwd,
+            str(cmdlen), str(syncsize), synchash,
+        ])
+        if auth != hmac_hex(cfg.secret, data):
+            conn.sendall(b"TD1 ERR bad auth\n")
+            return
+
+        if syncsize > 0:
+            have = hashlib.sha256(tar).hexdigest()
+            if have != synchash:
+                conn.sendall(b"TD1 ERR bad tar\n")
+                return
+            jobdir = os.path.join(cfg.workdir, "jobs", synchash)
+            os.makedirs(jobdir, exist_ok=True)
+            stamp = os.path.join(cfg.workdir, "jobs", "." + synchash + ".sha")
+            if not os.path.exists(stamp):
+                with tarfile.open(fileobj=io.BytesIO(tar), mode="r:*") as tf:
+                    try:
+                        tf.extractall(jobdir, filter="data")
+                    except TypeError:  # Python < 3.12
+                        tf.extractall(jobdir)
+                with open(stamp, "w", encoding="utf-8") as fh:
+                    fh.write(have + "\n")
+            rundir = jobdir
+        else:
+            jobdir = os.path.join(cfg.workdir, "jobs", job_id)
+            os.makedirs(jobdir, exist_ok=True)
+            try:
+                maybe = base64.b64decode(b64cwd).decode()
+            except Exception:  # noqa: BLE001 - a fake, keep it simple
+                maybe = ""
+            rundir = maybe if maybe and os.path.isdir(maybe) else jobdir
+
+        try:
+            cmd = cmd.decode("utf-8", "replace").replace("{dir}", rundir)
+        except Exception:  # noqa: BLE001
+            conn.sendall(b"TD1 ERR bad command\n")
+            return
+
+        ok_auth = hmac_hex(cfg.secret, "v1\nok\n%s\n%s" % (nonce, job_id))
+        conn.sendall(("TD1 OK %s %s %s\n" % (nonce, int(time.time()), ok_auth)).encode())
 
         try:
             proc = subprocess.run(
-                ["/bin/sh", "-c", cmd],
-                capture_output=True,
-                timeout=max(1, int(tmo)),
+                ["bash", "-lc", cmd], cwd=rundir,
+                capture_output=True, timeout=tmo,
             )
-            out = proc.stdout + proc.stderr
-            rc = proc.returncode
+            out, rc = proc.stdout + proc.stderr, proc.returncode
         except subprocess.TimeoutExpired:
-            out = b""
-            rc = 124
+            out, rc = b"", 124
 
         conn.sendall(out)
         conn.sendall(("TD1 DONE %s %s\n" % (nonce, rc)).encode())
@@ -90,35 +168,41 @@ def handle(conn, port):
         except OSError:
             pass
     finally:
+        try:
+            rfile.close()
+        except OSError:
+            pass
         conn.close()
 
 
 def main():
-    global HOST, SLOTS, USER
-    args = sys.argv[1:]
-    port = 47924
-    if args and args[0].isdigit():
-        port = int(args.pop(0))
-    while args:
-        flag = args.pop(0)
-        if flag == "--host" and args:
-            HOST = args.pop(0)
-        elif flag == "--slots" and args:
-            SLOTS = int(args.pop(0))
-        elif flag == "--user" and args:
-            USER = args.pop(0)
-        else:
-            sys.exit("unknown argument: %s" % flag)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("port", nargs="?", type=int, default=47924)
+    parser.add_argument("--host", default=HOST)
+    parser.add_argument("--slots", type=int, default=SLOTS)
+    parser.add_argument("--user", default=USER)
+    parser.add_argument("--secret-file")
+    parser.add_argument("--workdir", default="/tmp/td-fakework")
+    cfg = parser.parse_args()
+
+    secret = ""
+    if cfg.secret_file:
+        with open(cfg.secret_file, encoding="utf-8") as fh:
+            secret = fh.read().strip()
+    cfg.secret = secret
+    os.makedirs(os.path.join(cfg.workdir, "jobs"), exist_ok=True)
 
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    srv.bind(("0.0.0.0", port))
-    srv.listen(16)
-    sys.stderr.write("fake-slave listening on 0.0.0.0:%d\n" % port)
+    srv.bind(("0.0.0.0", cfg.port))
+    srv.listen(32)
+    sys.stderr.write("fake-slave v%s listening on 0.0.0.0:%d\n" % (VERSION, cfg.port))
     sys.stderr.flush()
     while True:
-        conn, _ = srv.accept()
-        threading.Thread(target=handle, args=(conn, port), daemon=True).start()
+        conn, addr = srv.accept()
+        threading.Thread(
+            target=handle, args=(conn, addr, cfg.port, cfg), daemon=True
+        ).start()
 
 
 if __name__ == "__main__":

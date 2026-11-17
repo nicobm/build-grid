@@ -41,6 +41,7 @@ TD_NICE=${TD_NICE:-10}
 TD_LAN_ONLY=${TD_LAN_ONLY:-1}
 TD_ENROLL=${TD_ENROLL:-1}
 TD_TIMEOUT=${TD_TIMEOUT:-900}
+TD_SYNC_WARN_MB=${TD_SYNC_WARN_MB:-64}
 TD_KEEP=${TD_KEEP:-0}
 TD_SCAN=${TD_SCAN:-}
 TD_SCAN_TIMEOUT=${TD_SCAN_TIMEOUT:-2}
@@ -83,6 +84,12 @@ slots_for() {
     s=$(( n * TD_CPU / 100 ))
     [ "$s" -lt 1 ] && s=1
     printf '%s' "$s"
+}
+warn_sync_size() { # $1=bytes $2=name
+    local mb=$(( ${1:-0} / 1024 / 1024 ))
+    if [ "${TD_SYNC_WARN_MB:-0}" -gt 0 ] && [ "$mb" -ge "$TD_SYNC_WARN_MB" ]; then
+        log "warning: sync '$2' is ${mb} MiB; use a smaller kit or --no-sync if it is not needed"
+    fi
 }
 td_hostname() { printf '%s' "${TD_NAME:-${HOSTNAME:-$(cat /etc/hostname 2>/dev/null || echo localhost)}}"; }
 td_user() { printf '%s' "${TD_USER:-unknown}"; }
@@ -188,16 +195,32 @@ local_subnets() {
 }
 
 expand_spec() { # a.b.c.0/24 | a.b.c.d | a.b.c.d-e
-    local spec=$1 base i
+    local spec=$1 prefix start end i
     case $spec in
         */*)
-            [ "${spec#*/}" = 24 ] || return 0
-            spec=${spec%/*}
-            for i in $(seq 1 254); do printf '%s.%s\n' "$spec" "$i"; done
+            prefix=${spec%/*}
+            if [ "${spec#*/}" != 24 ]; then
+                log "warning: only /24 scans are supported, ignoring $spec"
+                return 0
+            fi
+            for i in $(seq 1 254); do printf '%s.%s\n' "$prefix" "$i"; done
             ;;
         *-*)
-            base=${spec%-*}
-            for i in $(seq "${spec##*-}" "${spec##*-}"); do printf '%s\n' "$base"; done
+            prefix=${spec%-*}
+            start=${prefix##*.}
+            prefix=${prefix%.*}
+            end=${spec##*-}
+            case $start$end in
+                *[!0-9]*)
+                    log "warning: invalid range '$spec' (use a.b.c.first-last)"
+                    return 0
+                    ;;
+            esac
+            if [ "$start" -lt 1 ] || [ "$end" -gt 254 ] || [ "$start" -gt "$end" ]; then
+                log "warning: invalid range '$spec' (use 1-254, first <= last)"
+                return 0
+            fi
+            for i in $(seq "$start" "$end"); do printf '%s.%s\n' "$prefix" "$i"; done
             ;;
         *)
             printf '%s\n' "$spec"
@@ -299,8 +322,12 @@ scan_and_cache() {
     mkdir -p "$TD_CONFIG_DIR" 2>/dev/null
     if [ -n "$found" ]; then
         printf '%s\n' "$found" >"$TD_SLAVES_CACHE"
-    else
+    elif [ ! -s "$TD_SLAVES_CACHE" ]; then
+        # First scan with no results: create the file so wait_ready() succeeds.
         : >"$TD_SLAVES_CACHE"
+    else
+        # A transient network blip must not wipe workers that were alive.
+        log "scan found no workers; keeping cached list"
     fi
     [ -s "$TD_SECRET_FILE" ] && secret=$(<"$TD_SECRET_FILE")
     if [ "${TD_ROLE:-}" = master ] && [ -n "$secret" ] && [ -n "$found" ]; then
@@ -317,7 +344,7 @@ handle_worker() {
     mkdir -p "$TD_WORKDIR/jobs" "$TD_CONFIG_DIR" 2>/dev/null
     exec 2>>"$TD_WORKDIR/jobs/handler.err"
 
-    local line _a _b nonce ts auth id tmo b64cwd cmdlen syncsize syncname
+    local line _a _b nonce ts auth id tmo b64cwd cmdlen syncsize synchash
     IFS= read -r -t 10 line || exit 1
     case $line in
         "TD1 PING "*)
@@ -341,16 +368,20 @@ handle_worker() {
         *) printf 'TD1 ERR bad request\n'; exit 1 ;;
     esac
 
-    read -r _a _b nonce ts auth id tmo b64cwd cmdlen syncsize syncname <<<"$line"
-    [ -n "${tmo:-}" ] || tmo=$TD_TIMEOUT
+    read -r _a _b nonce ts auth id tmo b64cwd cmdlen syncsize synchash <<<"$line"
+    case ${tmo:-} in ''|*[!0-9]*) tmo=$TD_TIMEOUT ;; esac
+    [ "$tmo" -ge 1 ] 2>/dev/null || tmo=$TD_TIMEOUT
     case $cmdlen in ''|*[!0-9]*) printf 'TD1 ERR bad cmdlen\n'; exit 1 ;; esac
     case $syncsize in ''|*[!0-9]*) printf 'TD1 ERR bad syncsize\n'; exit 1 ;; esac
 
     local cmdfile="$TD_WORKDIR/jobs/.cmd.$$"
     local tarfile="$TD_WORKDIR/jobs/.sync.$$"
-    head -c "$cmdlen" >"$cmdfile" 2>/dev/null || { printf 'TD1 ERR short cmd\n'; exit 1; }
+    # A client that stalls after the header must not pin this handler forever.
+    timeout 60 head -c "$cmdlen" >"$cmdfile" 2>/dev/null ||
+        { printf 'TD1 ERR short cmd\n'; exit 1; }
     if [ "$syncsize" -gt 0 ]; then
-        head -c "$syncsize" >"$tarfile" 2>/dev/null || { printf 'TD1 ERR short sync\n'; exit 1; }
+        timeout "$((tmo + 60))" head -c "$syncsize" >"$tarfile" 2>/dev/null ||
+            { printf 'TD1 ERR short sync\n'; exit 1; }
     fi
 
     local secret=''
@@ -370,7 +401,7 @@ handle_worker() {
 
     local data want
     printf -v data 'v1\njob\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s' \
-        "$nonce" "$ts" "$id" "$tmo" "$b64cwd" "$cmdlen" "$syncsize" "$syncname"
+        "$nonce" "$ts" "$id" "$tmo" "$b64cwd" "$cmdlen" "$syncsize" "$synchash"
     want=$(hmac "$secret" "$data")
     if [ "$auth" != "$want" ]; then
         printf 'TD1 ERR bad auth\n'
@@ -378,16 +409,16 @@ handle_worker() {
     fi
 
     local jobdir rundir out rc
-    if [ -n "${syncname:-}" ]; then
-        jobdir="$TD_WORKDIR/jobs/$syncname"
+    if [ -n "${synchash:-}" ]; then
+        jobdir="$TD_WORKDIR/jobs/$synchash"
         mkdir -p "$jobdir"
         if [ "$syncsize" -gt 0 ]; then
             local have
             have=$(sha256_of "$tarfile")
-            if [ "$have" != "$(cat "$TD_WORKDIR/jobs/.$syncname.sha" 2>/dev/null)" ]; then
+            if [ "$have" != "$(cat "$TD_WORKDIR/jobs/.$synchash.sha" 2>/dev/null)" ]; then
                 tar -xf "$tarfile" -C "$jobdir" 2>/dev/null ||
                     { printf 'TD1 ERR bad tar\n'; exit 1; }
-                printf '%s\n' "$have" >"$TD_WORKDIR/jobs/.$syncname.sha"
+                printf '%s\n' "$have" >"$TD_WORKDIR/jobs/.$synchash.sha"
             fi
         fi
         rundir=$jobdir
@@ -422,7 +453,7 @@ $id")"
     printf 'TD1 DONE %s %s\n' "$nonce" "$rc"
 
     rm -f "$cmdfile" "$tarfile" 2>/dev/null
-    [ "${TD_KEEP:-0}" = 1 ] || [ -n "${syncname:-}" ] || rm -rf "$jobdir" 2>/dev/null
+    [ "${TD_KEEP:-0}" = 1 ] || [ -n "${synchash:-}" ] || rm -rf "$jobdir" 2>/dev/null
     exit 0
 }
 
@@ -436,7 +467,7 @@ run_remote() { # $1=host $2=port $3=cmd $4=cwd $5=tarfile $6=timeout ; prints st
 
     nonce=$(openssl rand -hex 16)
     ts=$(date +%s)
-    id="$$-$RANDOM"
+    id="$$-$(date +%s%N)-$(openssl rand -hex 4)"
     cmdlen=$(printf '%s' "$cmd" | wc -c | tr -d ' ')
     syncsize=0; synchash=
     if [ -n "$tarfile" ] && [ -s "$tarfile" ]; then
@@ -577,6 +608,7 @@ internal_run() {
         if [ -s "$tarf" ]; then
             syncsize=$(stat -c %s "$tarf" 2>/dev/null || echo 0)
             synchash=$(sha256_of "$tarf")
+            warn_sync_size "$syncsize" "$sync_name"
             jobdir="$TD_WORKDIR/jobs/$sync_name"
             mkdir -p "$jobdir"
             local have want
@@ -699,6 +731,7 @@ internal_build() {
             mkdir -p "$jobdir"
             local have want
             have=$(sha256_of "$tarf")
+            warn_sync_size "$(stat -c %s "$tarf" 2>/dev/null || echo 0)" "$sync_name"
             want=$(cat "$TD_CONFIG_DIR/sync.$sync_name.sha" 2>/dev/null)
             if [ "$have" != "$want" ]; then
                 tar -xf "$tarf" -C "$jobdir" 2>/dev/null || { log "error: bad tar"; rm -f "$tarf"; return 1; }
@@ -753,6 +786,7 @@ internal_build() {
 }
 
 internal_dispatch() {
+    load_config
     local sub=${1:-}
     shift || true
     case $sub in
@@ -796,9 +830,12 @@ hold() {
 
 daemon_worker() {
     mkdir -p "$TD_WORKDIR/jobs" "$TD_CONFIG_DIR" 2>/dev/null
+    : >"$TD_WORKDIR/jobs/handler.err" 2>/dev/null || true
     apply_firewall || die "refusing to run without the LAN-only firewall (TD_LAN_ONLY=0 to override)"
     start_distccd 0.0.0.0 || true
-    exec socat "TCP4-LISTEN:$TD_PORT,fork,reuseaddr" "SYSTEM:bash $SELF --handle-worker"
+    # max-children: don't let a stuck or hostile client fork without bound.
+    exec socat "TCP4-LISTEN:$TD_PORT,fork,reuseaddr,max-children=32" \
+        "SYSTEM:bash $SELF --handle-worker"
 }
 
 daemon_master() {
@@ -810,6 +847,7 @@ daemon_master() {
 }
 
 daemon() {
+    load_config
     case ${TD_ROLE:-auto} in
         master) daemon_master;;
         worker) daemon_worker;;
@@ -1040,7 +1078,9 @@ _cmd_fanout() { # $1=run|build
         iargs+=(--sync-name "$base")
         local tarf
         tarf=$(mktemp /tmp/td-sync.XXXXXX.tar)
-        ( cd "$sync_src" && tar -cf "$tarf" . ) || { rm -f "$tarf"; die "could not tar $sync_src"; }
+        # Compressed: GNU tar auto-detects gzip on extraction, so a v3 worker
+        # (or tools/farm.py sending a plain tar) keeps working either way.
+        ( cd "$sync_src" && tar -czf "$tarf" . ) || { rm -f "$tarf"; die "could not tar $sync_src"; }
         podman exec -i "$TD_CONTAINER_NAME" bash /opt/recomp-farm/recomp-farm.sh "${iargs[@]}" -- "$cmd" <"$tarf"
         local rc=$?
         rm -f "$tarf"
