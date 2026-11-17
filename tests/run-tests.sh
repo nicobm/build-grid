@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# End-to-end tests for toolbox-distcc.
+# End-to-end tests for podman-distcc.
 #
 # Runs a hub plus two simulated slaves on localhost using tests/fake-socat.py,
-# so it works on any machine (no toolbox, no socat, no second computer).
+# so it works on any machine (no podman, no socat, no second computer).
 set -uo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)

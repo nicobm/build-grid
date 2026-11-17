@@ -1,16 +1,19 @@
-# toolbox-distcc
+# podman-distcc
 
 Granja de compilación y pruebas **100% LAN** para el taller de recompilación de
-juegos. Un `master.sh` (la máquina donde corre OpenCode + la IA agéntica) manda
-comandos a N `slave.sh` (las otras máquinas de la casa) y devuelve los logs.
+juegos. Un `master.sh` manda comandos a N `slave.sh` y devuelve los logs.
 
-- No usa internet. Nunca. Todo el tráfico es TCP/UDP dentro de la LAN.
-- No usa SSH.
-- Los slaves **no abren puertos**: se conectan ellos hacia el master.
-- No hay una lista fija de máquinas: las que estén corriendo `slave.sh` aparecen
-  solas.
-- Cada job corre aislado en un contenedor (toolbox o podman rootless).
+- **Todo corre en podman rootless.** No se usa toolbox en ningún momento.
+- Los contenedores **no ven el filesystem del host** (ni `$HOME` ni el proyecto):
+  sólo un volumen propio (`slave-workspace` / `master-workspace`).
+- Los slaves **no tienen internet**: nftables dentro del contenedor sólo deja
+  salir a rangos RFC1918 (la LAN).
+- No usa SSH. Los slaves se conectan ellos hacia el master.
+- No hay lista fija de máquinas: las que estén corriendo `slave.sh` aparecen solas.
 - El límite de CPU lo elegís vos al lanzar el script.
+
+> El repositorio se va a renombrar a **podman-distcc**. Los nombres internos
+> (imagen, volúmenes, `~/.config/podman-distcc`) ya usan ese nombre.
 
 ---
 
@@ -19,37 +22,47 @@ comandos a N `slave.sh` (las otras máquinas de la casa) y devuelve los logs.
 ```
                  LAN (192.168.x.x)  —  nada sale a internet
    ┌──────────────────────────────┐
-   │ master.sh  (hub)             │
+   │ master.sh  (podman, host net)│
    │  TCP 47824  ← slaves         │
    │  UDP 47823  ← discovery      │
-   │  + ejecución local opcional  │
    └───────▲──────────▲───────────┘
            │          │   conexiones SALIENTES (funcionan detrás de NAT)
    ┌───────┴───┐  ┌───┴───────┐
    │ slave.sh  │  │ slave.sh  │   ... N máquinas, las que sean
-   │ podman    │  │ toolbox   │
-   │ alpine    │  │ fedora    │
+   │ podman    │  │ podman    │
+   │ LAN-only  │  │ LAN-only  │
    └───────────┘  └───────────┘
 ```
 
-**Por qué al revés (el slave conecta al master):** si los slaves son VMs de
-GNOME Boxes (red NAT de QEMU), desde la LAN no se puede entrar hacia adentro.
-Al revés sí: la VM sale, y el master le contesta por el mismo socket. Resultado:
-cero port-forwarding en las VMs, cero reglas de firewall en los slaves.
+**Por qué al revés (el slave conecta al master):** el master corre en una VM de
+GNOME Boxes (red NAT). Desde la LAN no se puede entrar hacia adentro. Al revés
+sí: la VM sale, y el master contesta por el mismo socket. Cero port-forwarding
+en los slaves, cero reglas de firewall en los slaves.
 
-El master mantiene un registro en memoria (archivos en `~/.cache/toolbox-distcc/state/hub/conn/`)
-con todos los slaves conectados. Cuando uno se cae, se desregistra solo y
-reintenta con backoff exponencial (1s, 2s, 4s… hasta 30s).
+El master mantiene un registro en memoria (archivos en
+`/workspace/.state/hub/conn/`) con todos los slaves conectados. Cuando uno se
+cae, se desregistra solo y reintenta con backoff (1s, 2s, 4s… hasta 30s).
+
+### Aislamiento
+
+| | slave | master |
+|---|---|---|
+| filesystem | sólo el volumen `podman-distcc-slave-workspace` en `/workspace` | sólo el volumen `podman-distcc-master-workspace` en `/workspace` |
+| red | `slirp4netns` + nftables: sólo RFC1918 | `--network=host` (tiene que aceptar conexiones de la LAN) |
+| internet | **no** | no lo necesita, pero no está bloqueado |
+| usuario | rootless, `--userns=keep-id` | rootless, `--userns=keep-id` |
+
+El script se monta **read-only** en `/opt/podman-distcc/`; es el único archivo
+del host que ve el contenedor.
 
 ### Descubrimiento
 
 `slave.sh` busca al master, en este orden:
 
 1. `TD_MASTER=ip` (variable de entorno o `--master ip`).
-2. El último master que funcionó (cacheado en `~/.cache/toolbox-distcc/state/master`).
+2. El último master que funcionó (cacheado en `/workspace/.state/master`).
 3. `127.0.0.1` (master y slave en la misma máquina).
 4. `10.0.2.2` — el gateway de QEMU/GNOME Boxes, o sea **el host de la VM**.
-   Si el master corre en ese host, se encuentra solo.
 5. Broadcast `255.255.255.255` (funciona con red puenteada).
 
 El master responde a un `TD1 PING` por UDP con `TD1 PONG role=master`. El slave
@@ -60,74 +73,61 @@ hace que funcione a través de NAT.
 
 ## 2. Instalación
 
-### 2.1 Master (Silverblue → VM de GNOME Boxes → toolbox)
+### 2.1 Imagen (una sola vez, único paso con internet)
 
-La cadena real es:
-
-```
-Silverblue (host)  →  GNOME Boxes VM (Fedora Silverblue)  →  toolbox (build-env)  →  master.sh
-```
-
-`master.sh` se re-ejecuta solo dentro del toolbox. Los contenedores de toolbox
-usan la red del host (`--network=host`), así que el hub que escucha en
-`47824/tcp` dentro del contenedor es el mismo puerto de la VM. Lo único que hay
-que resolver es que la LAN llegue a la VM (sección 7).
+En **todas** las máquinas (master y slaves):
 
 ```bash
-git clone <este repo> ~/toolbox-distcc
-cd ~/toolbox-distcc
-chmod +x master.sh slave.sh
+git clone <este repo> ~/podman-distcc
+cd ~/podman-distcc
+podman build -t localhost/podman-distcc:alpine -f Containerfile .
 ```
 
-No hay nada que configurar: el secreto se genera solo la primera vez que corrés
-`master.sh`, y los slaves lo piden en su primer contacto. Dentro de la VM, el
-toolbox ya lo tenés; sólo faltan las herramientas:
+La imagen es **Alpine latest** (el último *stable*, no `edge`). Trae bash, socat,
+openssl, nftables, coreutils, util-linux y el toolchain (`build-base`, `make`,
+`cmake`, `distcc`).
+
+Sin internet en esa máquina: construila en otra y pasala con
 
 ```bash
-toolbox create -c build-env
-toolbox run -c build-env sudo dnf install -y socat openssl
+podman save localhost/podman-distcc:alpine | ssh slave podman load
 ```
 
-El master compila **dentro de ese toolbox** cuando usás `--local`, con el mismo
-límite de CPU que le pases (`./master.sh 80 run --local -- ...`).
-
-### 2.2 Slaves con podman rootless + Alpine latest
-
-En cada máquina esclava (Silverblue, sin root, sin VM):
+### 2.2 Master (VM de GNOME Boxes)
 
 ```bash
-git clone <este repo> ~/toolbox-distcc
-cd ~/toolbox-distcc
-chmod +x master.sh slave.sh
+cd ~/podman-distcc
+./master.sh run -- 'uname -a'
+```
 
-# construir la imagen UNA vez (único paso que necesita internet)
-podman build -t localhost/toolbox-distcc:alpine -f Containerfile.alpine .
-# sin internet en esa máquina: construila en otra y pasala con
-#   podman save localhost/toolbox-distcc:alpine | ssh slave podman load
+Nada más. Crea el volumen `podman-distcc-master-workspace`, genera el secreto en
+`/workspace/.config/secret`, levanta el hub en un contenedor persistente
+(`podman-distcc-master`) y ejecuta el comando adentro.
 
-# arrancar
+El hub queda vivo entre invocaciones, así que los slaves no se reconectan cada
+vez:
+
+```bash
+podman logs -f podman-distcc-master   # logs del hub
+./master.sh stop                      # apagarlo
+```
+
+Si querés que el master vea tu árbol de trabajo (para `--sync` o `--local`),
+pasalo explícitamente; por defecto **no ve nada del host**:
+
+```bash
+TD_MOUNT=$PWD ./master.sh run --sync . -- make -j{slots}
+```
+
+### 2.3 Slaves (fierro pelado, sin Boxes)
+
+```bash
+cd ~/podman-distcc
 ./slave.sh
 ```
 
-Eso es todo. El slave encuentra el master, pide el secreto en el primer contacto
-(queda guardado en `~/.config/toolbox-distcc/secret`) y se queda esperando.
-Las máquinas de los slaves **no usan GNOME Boxes**: podman corre directo sobre
-el fierro.
-
-`slave.sh` detecta podman, entra al contenedor con `--network=host` (para ver la
-LAN) y `--userns=keep-id` (para que los archivos en `$HOME` sigan siendo tuyos),
-y se queda esperando. **Nunca corre podman como root.**
-
-### 2.3 Slaves con toolbox (Fedora)
-
-```bash
-toolbox create -c build-env
-toolbox run -c build-env sudo dnf install -y socat openssl distcc gcc gcc-c++ make
-./slave.sh
-```
-
-`TD_BACKEND=auto` elige toolbox si el contenedor existe, si no podman, si no
-corre directo en el host (con un warning).
+Crea el volumen `podman-distcc-slave-workspace`, aplica el firewall LAN-only,
+encuentra al master, se enrola solo y se queda esperando.
 
 ---
 
@@ -147,7 +147,7 @@ corre directo en el host (con un warning).
 ./master.sh 80 run --local -- make -j{slots}
 
 # mandar el árbol de trabajo y correr ahí adentro
-./master.sh run --sync ../.work/oto -- 'ls -la; ./otomedius-recomp .'
+TD_MOUNT=$PWD ./master.sh run --sync . -- 'ls -la; ./otomedius-recomp .'
 ```
 
 ### Placeholders
@@ -163,7 +163,7 @@ corre directo en el host (con un warning).
 
 ```
 --sync DIR      espeja DIR a cada slave antes de correr; {dir} apunta a la copia
---cwd DIR       directorio de trabajo en el slave (default: {dir} o $HOME)
+--cwd DIR       directorio de trabajo en el slave (default: {dir} o /workspace)
 --hosts LISTA   sólo esos slaves (nombre o id, separados por coma)
 --local         correr también en esta máquina
 --timeout SEG   timeout por slave (default 900)
@@ -199,16 +199,15 @@ Cómo se aplica, en orden de preferencia:
 2. `cpulimit` (si está instalado).
 3. `taskset` (fallback: fija la cantidad de cores equivalente).
 
-Además, `{slots}` se calcula con el mismo porcentaje (`nproc * pct / 100`), así
-que `make -j{slots}` no sobre-suscribe la máquina. En Alpine el límite cae en
-`taskset` (no hay systemd dentro del contenedor), que es exacto en cantidad de
-cores.
+En Alpine el límite cae en `taskset` (no hay systemd dentro del contenedor), que
+es exacto en cantidad de cores. Además `{slots}` se calcula con el mismo
+porcentaje (`nproc * pct / 100`), así que `make -j{slots}` no sobre-suscribe.
 
 ---
 
 ## 5. Cómo lo usa la IA agéntica
 
-Esto es lo que la IA de recompilación tiene que saber. El contrato es simple:
+El contrato es simple:
 
 > **`master.sh run` es un `bash -lc` remoto, en paralelo, que devuelve el log.**
 
@@ -225,11 +224,13 @@ Reglas para el agente:
 5. Para builds, usar `{slots}` en el `-j`. Para tests, usar `--timeout`.
 6. No hace falta saber cuántas máquinas hay: `run` le habla a todas las que
    estén conectadas en ese momento.
+7. El slave **no tiene internet**. Si el comando intenta bajar algo, va a
+   fallar: todo lo que necesite tiene que venir en la imagen o por `--sync`.
 
 Ejemplo real (el smoke test de Otomedius, repartido en toda la casa):
 
 ```bash
-./master.sh run --sync ../.work/oto --timeout 1200 -- '
+TD_MOUNT=$PWD ./master.sh run --sync ../.work/oto --timeout 1200 -- '
   SDL_VIDEODRIVER=offscreen SDL_AUDIODRIVER=dummy \
   OTOMEDIUS_BOOTDBG=1 OTOMEDIUS_QUIT_AT=4700 \
   OTOMEDIUS_TEXDBG=1 OTOMEDIUS_DUMP_FB=/tmp/tex2.ppm OTOMEDIUS_DUMP_AT=4640 \
@@ -239,13 +240,6 @@ Ejemplo real (el smoke test de Otomedius, repartido en toda la casa):
 '
 ```
 
-Ejemplo de build distribuido de verdad (con distcc, ver sección 6):
-
-```bash
-eval "$(./master.sh distcc-env)"
-make -j"$(nproc)" CC="distcc gcc" CXX="distcc g++"
-```
-
 ---
 
 ## 6. distcc: cuándo sirve y cuándo no
@@ -253,13 +247,11 @@ make -j"$(nproc)" CC="distcc gcc" CXX="distcc g++"
 `distcc` reparte **un solo** `make` entre varias máquinas, archivo por archivo.
 Es la única forma de acelerar *una* compilación. Pero:
 
-- Necesita que el master **entre** a los slaves (puerto 3632). Detrás de NAT de
-  GNOME Boxes eso no funciona sin port-forwarding. Con podman `--network=host`
-  en máquinas físicas, sí.
-- Todos los nodos necesitan **el mismo compilador y la misma libc**. Fedora
-  (glibc) y Alpine (musl) no son intercambiables: un `.o` compilado en Alpine no
-  linkea contra glibc. Para compilar el target de Fedora, los slaves tienen que
-  ser toolbox Fedora, no Alpine.
+- Necesita que el master **entre** a los slaves (puerto 3632). Con los slaves en
+  `slirp4netns` eso no funciona sin publicar el puerto (`-p 3632:3632`).
+- Todos los nodos necesitan **el mismo compilador y la misma libc**. Alpine
+  (musl) y Fedora (glibc) no son intercambiables: un `.o` compilado en Alpine no
+  linkea contra glibc.
 - No acelera el link final, ni el empaquetado, ni los tests.
 
 Por eso el diseño es híbrido:
@@ -271,11 +263,7 @@ Por eso el diseño es híbrido:
 | Probar el binario en varias máquinas        | `master.sh run`    |
 | Compilar en máquinas con distinta libc      | `master.sh run` (cada una con su toolchain) |
 
-Para levantar distccd en un slave:
-
-```bash
-./slave.sh --distccd
-```
+Para levantar distccd en un slave: `./slave.sh --distccd`.
 
 ---
 
@@ -285,8 +273,7 @@ Para levantar distccd en un slave:
 
 Los slaves de la LAN **no pueden** entrar a una VM NAT. Dos soluciones:
 
-**A. Port forwarding (recomendada, no toca la red del host).** En el host de la
-VM:
+**A. Port forwarding (recomendada).** En el host de la VM:
 
 ```bash
 virsh edit <nombre-de-la-vm>
@@ -303,9 +290,8 @@ y dentro de `<interface type='user'>` agregar:
 
 Después, en cada slave: `TD_MASTER=<ip-del-host-de-la-VM> ./slave.sh`.
 
-**B. Red puenteada.** Cambiar la interfaz de la VM a `type='bridge'` con un
-bridge del host. La VM pasa a tener IP de la LAN y el broadcast de descubrimiento
-funciona solo.
+**B. Red puenteada.** Cambiar la interfaz de la VM a `type='bridge'`. La VM pasa
+a tener IP de la LAN y el broadcast de descubrimiento funciona solo.
 
 ### Firewall
 
@@ -315,8 +301,6 @@ Sólo en el **master** (los slaves no reciben conexiones):
 sudo firewall-cmd --add-port=47824/tcp --add-port=47823/udp --permanent
 sudo firewall-cmd --reload
 ```
-
-Si además usás distcc, en los slaves: `--add-port=3632/tcp`.
 
 ### Verificar
 
@@ -330,7 +314,7 @@ ss -ltnp | grep 47824       # el hub escuchando
 ## 8. Seguridad
 
 - Todo el protocolo va firmado con HMAC-SHA256 usando un secreto compartido
-  (`~/.config/toolbox-distcc/secret`, modo 600). Sin el secreto, un slave no se
+  (`/workspace/.config/secret`, modo 600). Sin el secreto, un slave no se
   registra y un job no se ejecuta.
 - El secreto se genera solo en el master y se entrega al slave en el primer
   contacto (trust-on-first-use, como un `ssh` la primera vez). Si no querés eso,
@@ -338,7 +322,7 @@ ss -ltnp | grep 47824       # el hub escuchando
 - Hay ventana de reloj (±5 min) y caché de nonces contra replay.
 - **No hay cifrado del tráfico.** Es una LAN de confianza. Si no lo es, corré
   todo dentro de WireGuard.
-- El secreto no viaja nunca por la red: sólo viajan los HMAC.
+- Los slaves no ven el filesystem del host y no tienen salida a internet.
 
 ---
 
@@ -346,28 +330,28 @@ ss -ltnp | grep 47824       # el hub escuchando
 
 | Síntoma | Causa / solución |
 |---|---|
+| `image 'localhost/podman-distcc:alpine' not found` | `podman build -t localhost/podman-distcc:alpine -f Containerfile .` |
+| `could not install the LAN-only firewall` | El contenedor necesita `--cap-add=NET_ADMIN` (ya está en el script). Si tu podman no lo permite, `TD_LAN_ONLY=0`. |
 | `no slaves connected after 15s` | El slave no encuentra al master. Probá `TD_MASTER=<ip> ./slave.sh` y revisá el firewall del master. |
-| El slave dice `master rejected us: TD1 ERR bad auth` | Secretos distintos. Copiá `~/.config/toolbox-distcc/secret` del master. |
+| `master rejected us: TD1 ERR bad auth` | Secretos distintos. Borrá `/workspace/.config/secret` en el slave y reiniciá (se re-enrola). |
 | `TD1 ERR clock skew` | Relojes desincronizados más de 5 min. `timedatectl set-ntp true`. |
-| `socat not found` | `toolbox run -c build-env sudo dnf install -y socat` o reconstruir la imagen Alpine. |
-| `no local podman image found` | `podman build -t localhost/toolbox-distcc:alpine -f Containerfile.alpine .` |
 | El job dice `working directory does not exist` | Usaste `--cwd` con una ruta que no existe en el slave. Usá `--sync`. |
 | `exit=124` | Timeout. Subí `--timeout`. |
-| El hub no arranca | `~/.cache/toolbox-distcc/state/hub.log`. |
+| El hub no arranca | `/workspace/.state/hub.log` dentro del volumen del master. |
 
 ---
 
 ## 10. Tests
 
-No necesitan ni toolbox, ni podman, ni una segunda máquina: usan un `socat` de
-mentira (`tests/fake-socat.py`) y levantan un hub + dos slaves en localhost.
+No necesitan podman ni una segunda máquina: usan un `socat` de mentira
+(`tests/fake-socat.py`) y levantan un hub + dos slaves en localhost.
 
 ```bash
 ./tests/run-tests.sh
 ```
 
 Cubre: registro de slaves, fan-out, propagación de exit codes, sync con hash,
-rechazo de secretos inválidos y ejecución local.
+rechazo de secretos inválidos, límite de CPU y enrolamiento automático.
 
 ---
 
@@ -376,12 +360,12 @@ rechazo de secretos inválidos y ejecución local.
 ```
 master.sh              hub + CLI
 slave.sh               worker
-Containerfile.alpine   imagen de los slaves (podman rootless)
-config.example.env     plantilla de configuración
+Containerfile          imagen Alpine latest (podman rootless)
+config.example.env     plantilla de configuración (opcional)
 tests/                 suite end-to-end con socat falso
 ```
 
-**No hay nada que configurar.** El archivo `~/.config/toolbox-distcc/config.env`
-es opcional y sólo sirve para tres casos raros: master detrás de NAT
-(`TD_MASTER`), desactivar el enrolamiento (`TD_ENROLL=0`) o cambiar puertos.
-Ver `config.example.env`.
+**No hay nada que configurar.** El archivo `/workspace/.config/config.env` es
+opcional y sólo sirve para casos raros: master detrás de NAT (`TD_MASTER`),
+desactivar el enrolamiento (`TD_ENROLL=0`), desactivar el firewall LAN-only
+(`TD_LAN_ONLY=0`) o cambiar puertos. Ver `config.example.env`.

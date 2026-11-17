@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# toolbox-distcc - slave.sh
+# podman-distcc - slave.sh
 #
 # Worker node. Run it and forget about it: it finds the master on the LAN,
 # connects OUT to it (works behind NAT / GNOME Boxes user networking) and
-# waits for build/test jobs, which it runs inside a container
-# (toolbox on Fedora, or rootless podman with Alpine).
+# waits for build/test jobs, which it runs inside a rootless podman
+# container with no host filesystem and no internet (LAN only).
 #
-#   ./slave.sh                 start the worker (re-execs into the toolbox)
+#   ./slave.sh                 start the worker (re-execs into podman)
 #   ./slave.sh 70              same, but never use more than 70% of this machine
 #   ./slave.sh --distccd       also start distccd (needs inbound TCP, see README)
 #   ./slave.sh --master 1.2.3.4  force the master address
@@ -22,7 +22,7 @@ SELF=$(readlink -f -- "${BASH_SOURCE[0]}")
 # ---------------------------------------------------------------------------
 # configuration (file first, environment wins)
 # ---------------------------------------------------------------------------
-TD_CONFIG_DIR=${TD_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/toolbox-distcc}
+TD_CONFIG_DIR=${TD_CONFIG_DIR:-/workspace/.config}
 TD_CONFIG_FILE=${TD_CONFIG_FILE:-$TD_CONFIG_DIR/config.env}
 # shellcheck disable=SC1090
 [ -r "$TD_CONFIG_FILE" ] && . "$TD_CONFIG_FILE"
@@ -31,12 +31,12 @@ TD_SECRET=${TD_SECRET:-}
 TD_MASTER=${TD_MASTER:-}
 TD_PORT=${TD_PORT:-47824}                    # master hub (TCP, outbound)
 TD_DISCOVER_PORT=${TD_DISCOVER_PORT:-47823}  # discovery (UDP)
-TD_CONTAINER=${TD_CONTAINER:-build-env}
-TD_BACKEND=${TD_BACKEND:-auto}   # auto | toolbox | podman | host
-TD_IMAGE=${TD_IMAGE:-}          # empty = autodetect local image
+TD_IMAGE=${TD_IMAGE:-localhost/podman-distcc:alpine}
+TD_VOLUME=${TD_VOLUME:-podman-distcc-slave-workspace}
+TD_LAN_ONLY=${TD_LAN_ONLY:-1}   # 1 = nftables: only RFC1918 destinations
 TD_ENROLL=${TD_ENROLL:-1}       # 1 = a new slave gets the secret on first contact
-TD_WORKDIR=${TD_WORKDIR:-$HOME/.cache/toolbox-distcc/jobs}
-TD_STATE=${TD_STATE:-$HOME/.cache/toolbox-distcc/state}
+TD_WORKDIR=${TD_WORKDIR:-/workspace/jobs}
+TD_STATE=${TD_STATE:-/workspace/.state}
 # CPU cap, in percent of the WHOLE machine (100 = no cap).
 TD_CPU=${TD_CPU:-100}
 if [ -z "${TD_SLOTS:-}" ]; then
@@ -124,10 +124,14 @@ in_container() {
     [ -f /run/.containerenv ] || [ -f /.containerenv ] || [ -n "${container:-}" ]
 }
 
+distcc_running() {
+    [ -f "$TD_DISTCC_PIDFILE" ] &&
+        kill -0 "$(cat "$TD_DISTCC_PIDFILE" 2>/dev/null)" 2>/dev/null
+}
+
 need_socat() {
     command -v "$TD_SOCAT" >/dev/null 2>&1 ||
-        die "socat not found. Inside the toolbox run:
-  sudo dnf install -y socat"
+        die "socat not found. Rebuild the image: podman build -t $TD_IMAGE -f Containerfile ."
 }
 
 load_secret() {
@@ -145,103 +149,71 @@ save_secret() {
     log "saved the master secret in $TD_CONFIG_DIR/secret"
 }
 
-# Re-exec inside the isolation backend when we are on the immutable host.
-#   TD_BACKEND=auto     toolbox if the container exists, else podman, else host
-#   TD_BACKEND=toolbox  force toolbox
-#   TD_BACKEND=podman   force rootless podman (never root)
-#   TD_BACKEND=host     no isolation, run directly
+# Re-exec inside a rootless podman container. The container gets NO host
+# filesystem: only the named volume (slave-workspace) and this script, read-only.
 td_env_pairs() {
     local v
-    for v in TD_NO_TOOLBOX TD_SECRET TD_MASTER TD_PORT TD_DISCOVER_PORT TD_CONTAINER \
-        TD_WORKDIR TD_STATE TD_SLOTS TD_NICE TD_SOCAT TD_CPU TD_LIMIT_MODE \
-        TD_DISTCC_PORT TD_ALLOW TD_PIDFILE TD_DISTCC_PIDFILE TD_MASTER_CANDIDATES \
-        TD_BACKEND TD_IMAGE TD_ENROLL; do
+    for v in TD_NO_TOOLBOX TD_SECRET TD_MASTER TD_PORT TD_DISCOVER_PORT \
+        TD_WORKDIR TD_STATE TD_CONFIG_DIR TD_SLOTS TD_NICE TD_SOCAT TD_CPU \
+        TD_LIMIT_MODE TD_DISTCC_PORT TD_ALLOW TD_PIDFILE TD_DISTCC_PIDFILE \
+        TD_MASTER_CANDIDATES TD_IMAGE TD_VOLUME TD_ENROLL TD_LAN_ONLY; do
         printf '%s\0' "$v=${!v:-}"
     done
-}
-
-toolbox_first_container() {
-    toolbox list -c 2>/dev/null | awk 'NR > 1 && NF {
-        if ($2 ~ /^[0-9a-f]+$/) print $3; else print $2
-    }' | head -1
-}
-
-container_image() {
-    local img
-    for img in ${TD_IMAGE:-} \
-        localhost/toolbox-distcc:alpine \
-        docker.io/library/alpine:latest \
-        alpine:latest; do
-        [ -n "$img" ] || continue
-        podman image exists "$img" 2>/dev/null && { printf '%s' "$img"; return 0; }
-    done
-    return 1
 }
 
 ensure_container() {
     [ "${TD_NO_TOOLBOX:-0}" = 1 ] && return 0
     in_container && return 0
 
-    # If the default container name is not there, use whatever toolbox has.
-    if command -v toolbox >/dev/null 2>&1 &&
-        ! toolbox list -c 2>/dev/null | grep -qw -- "$TD_CONTAINER"; then
-        local alt
-        alt=$(toolbox_first_container)
-        [ -n "$alt" ] && TD_CONTAINER=$alt
-    fi
-
-    local backend=${TD_BACKEND:-auto}
-    if [ "$backend" = auto ]; then
-        if command -v toolbox >/dev/null 2>&1 &&
-            toolbox list -c 2>/dev/null | grep -qw -- "$TD_CONTAINER"; then
-            backend=toolbox
-        elif command -v podman >/dev/null 2>&1 && container_image >/dev/null; then
-            backend=podman
-        else
-            backend=host
-        fi
-    fi
+    command -v podman >/dev/null 2>&1 || die "podman not found"
+    podman image exists "$TD_IMAGE" 2>/dev/null || die "image '$TD_IMAGE' not found.
+Build it once (the only step that needs internet):
+  podman build -t $TD_IMAGE -f Containerfile ."
+    podman volume exists "$TD_VOLUME" 2>/dev/null || podman volume create "$TD_VOLUME" >/dev/null
 
     local -a pairs pargs
     mapfile -d '' -t pairs < <(td_env_pairs)
+    local p
+    for p in "${pairs[@]}"; do pargs+=(-e "$p"); done
 
-    case $backend in
-        toolbox)
-            if ! toolbox list -c 2>/dev/null | grep -qw -- "$TD_CONTAINER"; then
-                die "toolbox container '$TD_CONTAINER' does not exist. Create it with:
-  toolbox create -c $TD_CONTAINER
-  toolbox run -c $TD_CONTAINER sudo dnf install -y socat distcc gcc gcc-c++ make"
-            fi
-            log "entering toolbox container '$TD_CONTAINER'"
-            exec toolbox run -c "$TD_CONTAINER" -- env "${pairs[@]}" bash "$SELF" "$@"
-            ;;
-        podman)
-            local img
-            img=$(container_image) || die "no local podman image found. Build it once (needs internet):
-  podman build -t localhost/toolbox-distcc:alpine -f Containerfile.alpine .
-after that everything runs offline on the LAN."
-            local p
-            for p in "${pairs[@]}"; do pargs+=(-e "$p"); done
-            log "entering rootless podman container ($img)"
-            exec podman run --rm --network=host --userns=keep-id \
-                --security-opt label=disable \
-                -v "$HOME:$HOME" -v "$PWD:$PWD" -w "$PWD" \
-                -e HOME="$HOME" -e USER="${USER:-}" \
-                "${pargs[@]}" "$img" bash "$SELF" "$@"
-            ;;
-        host)
-            log "warning: no toolbox container and no podman image, running on the host"
-            return 0
-            ;;
-        *)
-            die "unknown TD_BACKEND=$backend (use auto, toolbox, podman or host)"
-            ;;
-    esac
+    log "entering rootless podman container ($TD_IMAGE, volume $TD_VOLUME)"
+    exec podman run --rm \
+        --name podman-distcc-slave --replace \
+        --network=slirp4netns:allow_host_loopback=false \
+        --cap-add=NET_ADMIN \
+        --userns=keep-id \
+        --security-opt label=disable \
+        --security-opt no-new-privileges \
+        -v "$TD_VOLUME:/workspace:Z" \
+        -v "$SELF:/opt/podman-distcc/slave.sh:ro,Z" \
+        -w /workspace \
+        -e HOME=/workspace \
+        -e TD_IN_CONTAINER=1 \
+        "${pargs[@]}" \
+        "$TD_IMAGE" bash /opt/podman-distcc/slave.sh "$@"
 }
 
-distcc_running() {
-    [ -f "$TD_DISTCC_PIDFILE" ] &&
-        kill -0 "$(cat "$TD_DISTCC_PIDFILE" 2>/dev/null)" 2>/dev/null
+# LAN-only egress: allow RFC1918 destinations, drop everything else.
+# Runs inside the container's own netns, so it cannot affect the host.
+apply_lan_only() {
+    [ "${TD_LAN_ONLY:-1}" = 1 ] || return 0
+    [ "${TD_IN_CONTAINER:-0}" = 1 ] || return 0   # only inside our own container
+    command -v nft >/dev/null 2>&1 || { log "error: nft not found, cannot enforce LAN-only"; return 1; }
+    if ! nft -f - 2>/dev/null <<'EOF'
+table inet td {
+    chain out {
+        type filter hook output priority 0; policy drop;
+        oif lo accept
+        ct state established,related accept
+        ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 } accept
+    }
+}
+EOF
+    then
+        log "error: could not install the LAN-only firewall (need --cap-add=NET_ADMIN)"
+        return 1
+    fi
+    log "LAN-only egress enforced: no internet from this container"
 }
 
 # ---------------------------------------------------------------------------
@@ -378,7 +350,7 @@ connect_and_serve() {
                 ;;
             *)
                 log "enrollment refused: $line"
-                log "copy ~/.config/toolbox-distcc/secret from the master, or enable TD_ENROLL=1 there"
+                log "copy /workspace/.config/secret from the master, or enable TD_ENROLL=1 there"
                 exec 3<&-; return 1
                 ;;
         esac
@@ -410,6 +382,7 @@ connect_and_serve() {
 serve() {
     ensure_container "$@"
     need_socat
+    apply_lan_only || die "refusing to run without the LAN-only firewall (set TD_LAN_ONLY=0 to override)"
     load_secret
     mkdir -p "$TD_STATE" "$TD_WORKDIR"
     printf '%s\n' "$$" > "$TD_PIDFILE"
@@ -437,8 +410,7 @@ serve() {
 start_distccd() {
     ensure_container --distccd "$@"
     command -v distccd >/dev/null 2>&1 ||
-        die "distccd not installed. Inside the toolbox run:
-  sudo dnf install -y distcc"
+        die "distccd not installed. Rebuild the image: podman build -t $TD_IMAGE -f Containerfile ."
     mkdir -p "$TD_STATE"
     if distcc_running; then
         log "distccd already running (pid $(cat "$TD_DISTCC_PIDFILE"))"
@@ -455,31 +427,37 @@ start_distccd() {
 }
 
 show_status() {
+    if in_container; then
+        if [ -f "$TD_PIDFILE" ] && kill -0 "$(cat "$TD_PIDFILE")" 2>/dev/null; then
+            log "worker running in this container (pid $(cat "$TD_PIDFILE"))"
+        else
+            log "worker not running in this container"
+        fi
+        distcc_running && log "distccd running (port $TD_DISTCC_PORT)"
+        [ -s "$TD_STATE/master" ] && log "last master: $(<"$TD_STATE/master")"
+        log "host=$(td_hostname) cpu=${TD_CPU}% slots=$TD_SLOTS image=$TD_IMAGE volume=$TD_VOLUME"
+        return 0
+    fi
     ensure_container --status "$@"
-    if [ -f "$TD_PIDFILE" ] && kill -0 "$(cat "$TD_PIDFILE")" 2>/dev/null; then
-        log "worker running (pid $(cat "$TD_PIDFILE"))"
-    else
-        log "worker not running"
-    fi
-    if distcc_running; then
-        log "distccd running (pid $(cat "$TD_DISTCC_PIDFILE"), port $TD_DISTCC_PORT)"
-    else
-        log "distccd not running"
-    fi
-    [ -s "$TD_STATE/master" ] && log "last master: $(<"$TD_STATE/master")"
-    log "host=$(td_hostname) slots=$TD_SLOTS cpu=${TD_CPU}% container=$TD_CONTAINER"
+    log "host=$(td_hostname) cpu=${TD_CPU}% slots=$TD_SLOTS image=$TD_IMAGE volume=$TD_VOLUME"
+    command -v podman >/dev/null 2>&1 || { log "podman not found"; return 0; }
+    local out
+    out=$(podman ps --filter "name=podman-distcc-slave" --format '{{.Names}}  {{.Status}}' 2>/dev/null)
+    if [ -n "$out" ]; then printf '[slave] %s\n' "$out" >&2; else log "worker not running"; fi
+    podman volume exists "$TD_VOLUME" 2>/dev/null && log "volume: $TD_VOLUME"
 }
 
 stop_worker() {
+    if in_container; then
+        if [ -f "$TD_PIDFILE" ]; then
+            kill "$(cat "$TD_PIDFILE")" 2>/dev/null
+            rm -f "$TD_PIDFILE"
+        fi
+        return 0
+    fi
     ensure_container --stop "$@"
-    if [ -f "$TD_PIDFILE" ]; then
-        kill "$(cat "$TD_PIDFILE")" 2>/dev/null
-        rm -f "$TD_PIDFILE"
-    fi
-    if [ -f "$TD_DISTCC_PIDFILE" ]; then
-        kill "$(cat "$TD_DISTCC_PIDFILE")" 2>/dev/null
-        rm -f "$TD_DISTCC_PIDFILE"
-    fi
+    command -v podman >/dev/null 2>&1 || die "podman not found"
+    podman ps -q --filter "name=podman-distcc-slave" | xargs -r podman stop >/dev/null 2>&1
     log "stopped"
 }
 

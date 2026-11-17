@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Minimal socat stand-in used by the test suite.
 
-Only implements the address forms toolbox-distcc uses:
+Only implements the address forms podman-distcc uses:
 
   socat -T N UDP4-RECVFROM:PORT,broadcast,fork,reuseaddr SYSTEM:CMD
   socat TCP4-LISTEN:PORT,fork,reuseaddr,keepalive SYSTEM:CMD

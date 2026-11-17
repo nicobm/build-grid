@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# toolbox-distcc - master.sh
+# podman-distcc - master.sh
 #
 # The master keeps a hub on the LAN. Every slave.sh that starts connects OUT
 # to it (so NAT'd VMs work with no port forwarding), registers itself, and
@@ -28,7 +28,7 @@ SELF=$(readlink -f -- "${BASH_SOURCE[0]}")
 # ---------------------------------------------------------------------------
 # configuration
 # ---------------------------------------------------------------------------
-TD_CONFIG_DIR=${TD_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/toolbox-distcc}
+TD_CONFIG_DIR=${TD_CONFIG_DIR:-/workspace/.config}
 TD_CONFIG_FILE=${TD_CONFIG_FILE:-$TD_CONFIG_DIR/config.env}
 # shellcheck disable=SC1090
 [ -r "$TD_CONFIG_FILE" ] && . "$TD_CONFIG_FILE"
@@ -36,11 +36,13 @@ TD_CONFIG_FILE=${TD_CONFIG_FILE:-$TD_CONFIG_DIR/config.env}
 TD_SECRET=${TD_SECRET:-}
 TD_PORT=${TD_PORT:-47824}
 TD_DISCOVER_PORT=${TD_DISCOVER_PORT:-47823}
-TD_CONTAINER=${TD_CONTAINER:-build-env}
-TD_BACKEND=${TD_BACKEND:-auto}   # auto | toolbox | podman | host
-TD_IMAGE=${TD_IMAGE:-}          # empty = autodetect local image
+TD_IMAGE=${TD_IMAGE:-localhost/podman-distcc:alpine}
+TD_VOLUME=${TD_VOLUME:-podman-distcc-master-workspace}
+# Optional extra bind mount for the work tree (empty = no host filesystem).
+# Example: TD_MOUNT=$PWD ./master.sh run --sync . -- make
+TD_MOUNT=${TD_MOUNT:-}
 TD_ENROLL=${TD_ENROLL:-1}       # 1 = a new slave gets the secret on first contact
-TD_STATE=${TD_STATE:-$HOME/.cache/toolbox-distcc/state}
+TD_STATE=${TD_STATE:-/workspace/.state}
 TD_HUB_DIR=${TD_HUB_DIR:-$TD_STATE/hub}
 TD_HUB_PIDFILE=${TD_HUB_PIDFILE:-$TD_STATE/hub.pid}
 # CPU cap for the local share, in percent of the WHOLE machine (100 = no cap).
@@ -66,6 +68,16 @@ sq() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
 rand_hex() { openssl rand -hex "${1:-16}"; }
 hmac() { printf '%s' "$1" | openssl dgst -sha256 -hmac "$TD_SECRET" -r | awk '{print $1}'; }
 human() { awk -v b="$1" 'BEGIN{ if (b>1048576) printf "%.1f MiB", b/1048576; else printf "%.0f KiB", b/1024 }'; }
+
+relay_payload() { # $1 = bytes, stdin -> stdout
+    local size=$1
+    local full=$(( size / 1048576 )) rem=$(( size % 1048576 ))
+    local k=$(( rem / 1024 )) b=$(( rem % 1024 ))
+    [ "$full" -gt 0 ] && dd bs=1M count="$full" iflag=fullblock 2>/dev/null
+    [ "$k" -gt 0 ] && dd bs=1k count="$k" iflag=fullblock 2>/dev/null
+    [ "$b" -gt 0 ] && dd bs=1 count="$b" iflag=fullblock 2>/dev/null
+    return 0
+}
 
 # First N CPU ids this process is allowed to run on (for the taskset fallback).
 td_first_cpus() {
@@ -125,8 +137,7 @@ in_container() {
 
 need_socat() {
     command -v "$TD_SOCAT" >/dev/null 2>&1 ||
-        die "socat not found. Inside the toolbox run:
-  sudo dnf install -y socat"
+        die "socat not found. Rebuild the image: podman build -t $TD_IMAGE -f Containerfile ."
 }
 
 load_secret() {
@@ -143,107 +154,69 @@ load_secret() {
     export TD_SECRET
 }
 
-# Re-exec inside the isolation backend when we are on the immutable host.
-#   TD_BACKEND=auto     toolbox if the container exists, else podman, else host
-#   TD_BACKEND=toolbox  force toolbox
-#   TD_BACKEND=podman   force rootless podman (never root)
-#   TD_BACKEND=host     no isolation, run directly
+# Re-exec inside a rootless podman container. No host filesystem: only the
+# named volume (master-workspace) and this script, read-only. If you need the
+# work tree inside, pass TD_MOUNT=/path/to/project explicitly.
 td_env_pairs() {
     local v
-    for v in TD_NO_TOOLBOX TD_SECRET TD_PORT TD_DISCOVER_PORT TD_CONTAINER \
-        TD_STATE TD_HUB_DIR TD_HUB_PIDFILE TD_SLOTS TD_NICE TD_SOCAT TD_CPU \
-        TD_LIMIT_MODE TD_DISTCC_PORT TD_BACKEND TD_IMAGE TD_ENROLL; do
+    for v in TD_NO_TOOLBOX TD_SECRET TD_PORT TD_DISCOVER_PORT TD_STATE \
+        TD_HUB_DIR TD_HUB_PIDFILE TD_SLOTS TD_NICE TD_SOCAT TD_CPU \
+        TD_LIMIT_MODE TD_DISTCC_PORT TD_IMAGE TD_VOLUME TD_ENROLL; do
         printf '%s\0' "$v=${!v:-}"
     done
-}
-
-toolbox_first_container() {
-    toolbox list -c 2>/dev/null | awk 'NR > 1 && NF {
-        if ($2 ~ /^[0-9a-f]+$/) print $3; else print $2
-    }' | head -1
-}
-
-container_image() {
-    local img
-    for img in ${TD_IMAGE:-} \
-        localhost/toolbox-distcc:alpine \
-        docker.io/library/alpine:latest \
-        alpine:latest; do
-        [ -n "$img" ] || continue
-        podman image exists "$img" 2>/dev/null && { printf '%s' "$img"; return 0; }
-    done
-    return 1
 }
 
 ensure_container() {
     [ "${TD_NO_TOOLBOX:-0}" = 1 ] && return 0
     in_container && return 0
 
-    # If the default container name is not there, use whatever toolbox has.
-    if command -v toolbox >/dev/null 2>&1 &&
-        ! toolbox list -c 2>/dev/null | grep -qw -- "$TD_CONTAINER"; then
-        local alt
-        alt=$(toolbox_first_container)
-        [ -n "$alt" ] && TD_CONTAINER=$alt
-    fi
+    command -v podman >/dev/null 2>&1 || die "podman not found"
+    podman image exists "$TD_IMAGE" 2>/dev/null || die "image '$TD_IMAGE' not found.
+Build it once (the only step that needs internet):
+  podman build -t $TD_IMAGE -f Containerfile ."
+    podman volume exists "$TD_VOLUME" 2>/dev/null || podman volume create "$TD_VOLUME" >/dev/null
 
-    local backend=${TD_BACKEND:-auto}
-    if [ "$backend" = auto ]; then
-        if command -v toolbox >/dev/null 2>&1 &&
-            toolbox list -c 2>/dev/null | grep -qw -- "$TD_CONTAINER"; then
-            backend=toolbox
-        elif command -v podman >/dev/null 2>&1 && container_image >/dev/null; then
-            backend=podman
-        else
-            backend=host
-        fi
-    fi
-
-    local -a pairs pargs
+    local -a pairs pargs mounts
     mapfile -d '' -t pairs < <(td_env_pairs)
+    local p
+    for p in "${pairs[@]}"; do pargs+=(-e "$p"); done
+    if [ -n "${TD_MOUNT:-}" ]; then
+        [ -d "$TD_MOUNT" ] || die "TD_MOUNT is not a directory: $TD_MOUNT"
+        mounts+=(-v "$TD_MOUNT:$TD_MOUNT:Z")
+    fi
 
-    case $backend in
-        toolbox)
-            if ! toolbox list -c 2>/dev/null | grep -qw -- "$TD_CONTAINER"; then
-                die "toolbox container '$TD_CONTAINER' does not exist. Create it with:
-  toolbox create -c $TD_CONTAINER
-  toolbox run -c $TD_CONTAINER sudo dnf install -y socat distcc gcc gcc-c++ make"
-            fi
-            log "entering toolbox container '$TD_CONTAINER'"
-            exec toolbox run -c "$TD_CONTAINER" -- env "${pairs[@]}" bash "$SELF" "$@"
-            ;;
-        podman)
-            local img
-            img=$(container_image) || die "no local podman image found. Build it once (needs internet):
-  podman build -t localhost/toolbox-distcc:alpine -f Containerfile.alpine .
-after that everything runs offline on the LAN."
-            local p
-            for p in "${pairs[@]}"; do pargs+=(-e "$p"); done
-            log "entering rootless podman container ($img)"
-            exec podman run --rm --network=host --userns=keep-id \
-                --security-opt label=disable \
-                -v "$HOME:$HOME" -v "$PWD:$PWD" -w "$PWD" \
-                -e HOME="$HOME" -e USER="${USER:-}" \
-                "${pargs[@]}" "$img" bash "$SELF" "$@"
-            ;;
-        host)
-            log "warning: no toolbox container and no podman image, running on the host"
-            return 0
-            ;;
-        *)
-            die "unknown TD_BACKEND=$backend (use auto, toolbox, podman or host)"
-            ;;
-    esac
-}
+    local -a dargs=(
+        --rm
+        --network=host
+        --userns=keep-id
+        --security-opt label=disable
+        --security-opt no-new-privileges
+        -v "$TD_VOLUME:/workspace:Z"
+        -v "$SELF:/opt/podman-distcc/master.sh:ro,Z"
+        "${mounts[@]}"
+        -w /workspace
+        -e HOME=/workspace
+        -e TD_IN_CONTAINER=1
+        "${pargs[@]}"
+        "$TD_IMAGE" bash /opt/podman-distcc/master.sh
+    )
 
-relay_payload() { # $1 = bytes, stdin -> stdout
-    local size=$1
-    local full=$(( size / 1048576 )) rem=$(( size % 1048576 ))
-    local k=$(( rem / 1024 )) b=$(( rem % 1024 ))
-    [ "$full" -gt 0 ] && dd bs=1M count="$full" iflag=fullblock 2>/dev/null
-    [ "$k" -gt 0 ] && dd bs=1k count="$k" iflag=fullblock 2>/dev/null
-    [ "$b" -gt 0 ] && dd bs=1 count="$b" iflag=fullblock 2>/dev/null
-    return 0
+    # `serve` is the long-lived hub container; everything else execs into it.
+    if [ "${1:-}" = serve ]; then
+        log "starting the hub container (follow logs with: podman logs -f podman-distcc-master)"
+        exec podman run -d --name podman-distcc-master --replace "${dargs[@]}" serve
+    fi
+    if [ "${1:-}" = stop ]; then
+        exec podman stop podman-distcc-master
+    fi
+    if ! podman ps --format '{{.Names}}' 2>/dev/null | grep -qx podman-distcc-master; then
+        log "starting the hub container"
+        podman run -d --name podman-distcc-master --replace "${dargs[@]}" serve >/dev/null ||
+            die "could not start the hub container"
+        sleep 1
+    fi
+    exec podman exec -i "${pargs[@]}" podman-distcc-master \
+        bash /opt/podman-distcc/master.sh "$@"
 }
 
 # ---------------------------------------------------------------------------
@@ -733,11 +706,18 @@ EOF
 }
 
 cmd_stop() {
-    ensure_container stop "$@"
-    if [ -f "$TD_HUB_PIDFILE" ]; then
-        kill "$(cat "$TD_HUB_PIDFILE")" 2>/dev/null
-        rm -f "$TD_HUB_PIDFILE"
+    if in_container; then
+        if [ -f "$TD_HUB_PIDFILE" ]; then
+            kill "$(cat "$TD_HUB_PIDFILE")" 2>/dev/null
+            rm -f "$TD_HUB_PIDFILE"
+        fi
+        rm -f "$TD_HUB_DIR"/conn/*.meta "$TD_HUB_DIR"/conn/*.in 2>/dev/null
+        log "hub stopped"
+        return 0
     fi
+    ensure_container stop "$@"
+    command -v podman >/dev/null 2>&1 || die "podman not found"
+    podman ps -q --filter "name=podman-distcc-master" | xargs -r podman stop >/dev/null 2>&1
     rm -f "$TD_HUB_DIR"/conn/*.meta "$TD_HUB_DIR"/conn/*.in 2>/dev/null
     log "hub stopped"
 }
