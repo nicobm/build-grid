@@ -37,6 +37,7 @@ TD_SLAVES_CACHE=${TD_SLAVES_CACHE:-$TD_CONFIG_DIR/slaves.cache}
 TD_PORT=${TD_PORT:-47824}
 TD_DISTCC_PORT=${TD_DISTCC_PORT:-3632}
 TD_CPU=${TD_CPU:-100}
+TD_SLOTS=${TD_SLOTS:-}
 TD_NICE=${TD_NICE:-10}
 TD_LAN_ONLY=${TD_LAN_ONLY:-1}
 TD_ENROLL=${TD_ENROLL:-1}
@@ -79,10 +80,19 @@ hmac() { printf '%s' "$2" | openssl dgst -sha256 -hmac "$1" 2>/dev/null | awk '{
 sha256_of() { sha256sum "$1" 2>/dev/null | awk '{print $1}'; }
 nproc_eff() { local n; n=$(nproc 2>/dev/null || echo 1); [ "$n" -ge 1 ] 2>/dev/null || n=1; printf '%s' "$n"; }
 slots_for() {
-    local n s
-    n=$(nproc_eff)
-    s=$(( n * TD_CPU / 100 ))
-    [ "$s" -lt 1 ] && s=1
+    # Inside the container the cgroup already applies TD_CPU, so nproc there
+    # may be rounded down.  cmd_up computes the real slot count on the host
+    # and passes it as TD_SLOTS; fall back to the old formula otherwise.
+    local n s=${TD_SLOTS:-}
+    if [ -z "$s" ]; then
+        n=$(nproc_eff)
+        s=$n
+        if [ "${TD_IN_CONTAINER:-0}" != 1 ] && [ "${TD_CPU:-100}" -lt 100 ]; then
+            s=$(( n * TD_CPU / 100 ))
+        fi
+    fi
+    [ "$s" -lt 1 ] 2>/dev/null && s=1
+    [ -z "$s" ] && s=1
     printf '%s' "$s"
 }
 warn_sync_size() { # $1=bytes $2=name
@@ -209,6 +219,15 @@ expand_spec() { # a.b.c.0/24 | a.b.c.d | a.b.c.d-e
                 log "warning: only /24 scans are supported, ignoring $spec"
                 return 0
             fi
+            # a.b.c.0/24 -> a.b.c (NOT a.b.c.0.1)
+            case $prefix in
+                *.*.*.*) prefix=${prefix%.*} ;;
+                *.*.*) ;;
+                *)
+                    log "warning: invalid /24 '$spec' (use a.b.c.0/24)"
+                    return 0
+                    ;;
+            esac
             for i in $(seq 1 254); do printf '%s.%s\n' "$prefix" "$i"; done
             ;;
         *-*)
@@ -1141,6 +1160,11 @@ cmd_up() {
     ensure_image
     podman volume exists "$TD_VOLUME" 2>/dev/null || podman volume create "$TD_VOLUME" >/dev/null
 
+    local slots=${TD_SLOTS:-}
+    if [ -z "$slots" ]; then
+        slots=$(awk -v n="$(nproc_eff)" -v p="$TD_CPU" \
+            'BEGIN{s=int(n*p/100); if (s<1) s=1; print s}')
+    fi
     local -a cpus=()
     if [ "$TD_CPU" -lt 100 ]; then
         local c
@@ -1173,6 +1197,7 @@ cmd_up() {
         -e TD_NAME="$TD_NAME" \
         -e TD_USER="$TD_USER" \
         -e TD_CPU="$TD_CPU" \
+        -e TD_SLOTS="$slots" \
         -e TD_PORT="$TD_PORT" \
         -e TD_DISTCC_PORT="$TD_DISTCC_PORT" \
         -e TD_WORKDIR="$TD_WORKDIR" \
