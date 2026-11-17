@@ -48,7 +48,7 @@ cae, se desregistra solo y reintenta con backoff (1s, 2s, 4s… hasta 30s).
 | | slave | master |
 |---|---|---|
 | filesystem | sólo el volumen `podman-distcc-slave-workspace` en `/workspace` | sólo el volumen `podman-distcc-master-workspace` en `/workspace` |
-| red | `slirp4netns` + nftables: sólo RFC1918 | `--network=host` (tiene que aceptar conexiones de la LAN) |
+| red | `pasta` + nftables: sólo RFC1918 | `--network=host` (tiene que aceptar conexiones de la LAN) |
 | internet | **no** | no lo necesita, pero no está bloqueado |
 | usuario | rootless, `--userns=keep-id` | rootless, `--userns=keep-id` |
 
@@ -250,7 +250,7 @@ TD_MOUNT=$PWD ./master.sh run --sync ../.work/oto --timeout 1200 -- '
 Es la única forma de acelerar *una* compilación. Pero:
 
 - Necesita que el master **entre** a los slaves (puerto 3632). Con los slaves en
-  `slirp4netns` eso no funciona sin publicar el puerto (`-p 3632:3632`).
+  `pasta` eso no funciona sin publicar el puerto (`-p 3632:3632`).
 - Todos los nodos necesitan **el mismo compilador y la misma libc**. Alpine
   (musl) y Fedora (glibc) no son intercambiables: un `.o` compilado en Alpine no
   linkea contra glibc.

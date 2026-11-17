@@ -193,7 +193,7 @@ ensure_container() {
     log "entering rootless podman container ($TD_IMAGE, volume $TD_VOLUME)"
     exec podman run --rm \
         --name podman-distcc-slave --replace \
-        --network=slirp4netns:allow_host_loopback=false \
+        --network=pasta \
         --cap-add=NET_ADMIN \
         --userns=keep-id \
         --security-opt label=disable \
