@@ -1,0 +1,1120 @@
+#!/usr/bin/env bash
+# recomp-farm.sh - one script, one background container per machine.
+#
+# Every machine runs the same script.  The role is detected from the network:
+#
+#   master  the NAT'd VM (10.0.2.0/24 with gateway 10.0.2.2).  It DIALS the
+#           workers, scans the LAN, keeps the registry and runs the build.
+#   worker  every other machine.  It LISTENS on tcp/47824 and runs distccd.
+#
+# The container is persistent and managed manually:
+#
+#   ./recomp-farm.sh up          # start the daemon in the background
+#   ./recomp-farm.sh status      # what workers are alive
+#   ./recomp-farm.sh build -- make -j{total_slots}
+#   ./recomp-farm.sh run -- 'uname -a'
+#   ./recomp-farm.sh down        # stop it
+#   podman ps -a                 # it is called recomp-farm
+#
+# The host script is a thin client: every command runs inside the container
+# with `podman exec`, so the toolchain and the volume are always the same.
+set -u
+
+SELF=$(readlink -f -- "${BASH_SOURCE[0]}")
+SELF_DIR=$(dirname -- "$SELF")
+VERSION=3.0.0
+
+# ---------------------------------------------------------------------------
+# configuration (all overridable by environment or --flags)
+TD_IMAGE=${TD_IMAGE:-localhost/podman-distcc:alpine}
+TD_VOLUME=${TD_VOLUME:-recomp-farm-workspace}
+TD_WORKDIR=${TD_WORKDIR:-/workspace}
+TD_CONFIG_DIR=${TD_CONFIG_DIR:-$TD_WORKDIR/.config}
+TD_CONFIG_FILE=${TD_CONFIG_FILE:-$TD_CONFIG_DIR/config.env}
+TD_SECRET_FILE=${TD_SECRET_FILE:-$TD_CONFIG_DIR/secret}
+TD_SLAVES_FILE=${TD_SLAVES_FILE:-$TD_CONFIG_DIR/slaves}
+TD_SLAVES_CACHE=${TD_SLAVES_CACHE:-$TD_CONFIG_DIR/slaves.cache}
+TD_PORT=${TD_PORT:-47824}
+TD_DISTCC_PORT=${TD_DISTCC_PORT:-3632}
+TD_CPU=${TD_CPU:-100}
+TD_NICE=${TD_NICE:-10}
+TD_LAN_ONLY=${TD_LAN_ONLY:-1}
+TD_ENROLL=${TD_ENROLL:-1}
+TD_TIMEOUT=${TD_TIMEOUT:-900}
+TD_KEEP=${TD_KEEP:-0}
+TD_SCAN=${TD_SCAN:-}
+TD_SCAN_TIMEOUT=${TD_SCAN_TIMEOUT:-2}
+TD_SCAN_WORKERS=${TD_SCAN_WORKERS:-128}
+TD_SCAN_INTERVAL=${TD_SCAN_INTERVAL:-60}
+TD_EXCLUDE=${TD_EXCLUDE:-}
+TD_ROLE=${TD_ROLE:-auto}
+TD_NAME=${TD_NAME:-}
+TD_USER=${TD_USER:-$(id -un 2>/dev/null || echo unknown)}
+TD_CONTAINER_NAME=${TD_CONTAINER_NAME:-recomp-farm}
+TD_IN_CONTAINER=${TD_IN_CONTAINER:-0}
+TD_QUIET=${TD_QUIET:-0}
+TD_CC=${TD_CC:-distcc gcc}
+TD_CXX=${TD_CXX:-distcc g++}
+TD_SLAVES=${TD_SLAVES:-}
+
+log() { [ "${TD_QUIET:-0}" = 1 ] || printf '[farm] %s\n' "$*" >&2; }
+die() { printf '[farm] error: %s\n' "$*" >&2; exit 2; }
+
+in_container() {
+    [ "${TD_IN_CONTAINER:-0}" = 1 ] && return 0
+    [ -f /run/.containerenv ] && return 0
+    [ -f /.dockerenv ] && return 0
+    return 1
+}
+
+load_config() {
+    [ -r "$TD_CONFIG_FILE" ] && . "$TD_CONFIG_FILE"
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# small helpers
+hmac() { printf '%s' "$2" | openssl dgst -sha256 -hmac "$1" 2>/dev/null | awk '{print $NF}'; }
+sha256_of() { sha256sum "$1" 2>/dev/null | awk '{print $1}'; }
+nproc_eff() { local n; n=$(nproc 2>/dev/null || echo 1); [ "$n" -ge 1 ] 2>/dev/null || n=1; printf '%s' "$n"; }
+slots_for() {
+    local n s
+    n=$(nproc_eff)
+    s=$(( n * TD_CPU / 100 ))
+    [ "$s" -lt 1 ] && s=1
+    printf '%s' "$s"
+}
+td_hostname() { printf '%s' "${TD_NAME:-${HOSTNAME:-$(cat /etc/hostname 2>/dev/null || echo localhost)}}"; }
+td_user() { printf '%s' "${TD_USER:-unknown}"; }
+
+lan_ip() {
+    local ip
+    ip=$(ip -4 -o addr show scope global 2>/dev/null |
+        awk '{print $4}' | cut -d/ -f1 | grep -v '^127\.' | head -n1)
+    [ -n "$ip" ] || ip=$(hostname -I 2>/dev/null | awk '{print $1}')
+    printf '%s' "${ip:-0.0.0.0}"
+}
+
+lan_ips() {
+    ip -4 -o addr show scope global 2>/dev/null |
+        awk '{print $4}' | cut -d/ -f1 | grep -v '^127\.' | tr '\n' ' '
+}
+
+detect_role() {
+    local ip gw
+    ip=$(lan_ip)
+    gw=$(ip route 2>/dev/null | awk '/^default /{print $3; exit}')
+    case $ip in
+        10.0.2.*) [ "$gw" = "10.0.2.2" ] && { printf 'master'; return 0; } ;;
+    esac
+    printf 'worker'
+}
+
+load_secret() {
+    mkdir -p "$TD_CONFIG_DIR" 2>/dev/null
+    if [ -s "$TD_SECRET_FILE" ]; then SECRET=$(<"$TD_SECRET_FILE"); return 0; fi
+    if [ "${TD_ROLE:-auto}" = master ]; then
+        SECRET=$(openssl rand -hex 32) || die "openssl rand failed"
+        ( umask 077; printf '%s\n' "$SECRET" >"$TD_SECRET_FILE" ) ||
+            die "cannot write $TD_SECRET_FILE"
+        log "created the shared secret in $TD_SECRET_FILE"
+    else
+        SECRET=''
+    fi
+}
+
+render() { # $1=cmd $2=host $3=slots $4=total $5=dir(optional) $6=user(optional)
+    local cmd=$1
+    cmd=${cmd//\{slots\}/$3}
+    cmd=${cmd//\{total_slots\}/$4}
+    cmd=${cmd//\{host\}/$2}
+    [ -n "${5:-}" ] && cmd=${cmd//\{dir\}/$5}
+    [ -n "${6:-}" ] && cmd=${cmd//\{user\}/$6}
+    printf '%s' "$cmd"
+}
+
+# ---------------------------------------------------------------------------
+# LAN-only firewall (worker only; the master uses host networking)
+apply_firewall() {
+    [ "${TD_LAN_ONLY:-1}" = 1 ] || return 0
+    in_container || return 0
+    command -v nft >/dev/null 2>&1 || { log "error: nft not found"; return 1; }
+    local err
+    err=$(nft -f - 2>&1 <<EOF
+table inet tdfw {
+  chain input {
+    type filter hook input priority 0; policy drop;
+    ct state established,related accept
+    iif lo accept
+    tcp dport $TD_PORT accept
+    tcp dport $TD_DISTCC_PORT accept
+  }
+  chain output {
+    type filter hook output priority 0; policy drop;
+    ct state established,related accept
+    oif lo accept
+    ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } accept
+    ip6 daddr { fc00::/7, fe80::/10 } accept
+  }
+}
+EOF
+) || {
+        log "error: cannot apply the LAN-only firewall"
+        [ -n "$err" ] && printf '%s\n' "$err" >&2
+        log "hint: the container needs --cap-add=NET_ADMIN; or set TD_LAN_ONLY=0"
+        return 1
+    }
+    log "LAN-only egress enforced: no internet from this container"
+}
+
+# ---------------------------------------------------------------------------
+# discovery
+slave_list() {
+    local raw=${TD_SLAVES:-}
+    if [ -z "$raw" ] && [ -r "$TD_SLAVES_FILE" ]; then
+        raw=$(grep -v '^[[:space:]]*#' "$TD_SLAVES_FILE" 2>/dev/null | tr '\n' ' ')
+    fi
+    [ -z "$raw" ] && return 0
+    printf '%s\n' "$raw" | tr ',' ' ' | tr -s ' \t\n' '\n' | grep -v '^$'
+}
+
+local_subnets() {
+    ip -4 -o addr show scope global 2>/dev/null | awk '{print $4}' |
+        while IFS=/ read -r ip mask; do
+            [ -n "$ip" ] || continue
+            case $ip in 127.*) continue;; esac
+            printf '%s/%s\n' "$ip" "${mask:-24}"
+        done
+}
+
+expand_spec() { # a.b.c.0/24 | a.b.c.d | a.b.c.d-e
+    local spec=$1 base i
+    case $spec in
+        */*)
+            [ "${spec#*/}" = 24 ] || return 0
+            spec=${spec%/*}
+            for i in $(seq 1 254); do printf '%s.%s\n' "$spec" "$i"; done
+            ;;
+        *-*)
+            base=${spec%-*}
+            for i in $(seq "${spec##*-}" "${spec##*-}"); do printf '%s\n' "$base"; done
+            ;;
+        *)
+            printf '%s\n' "$spec"
+            ;;
+    esac
+}
+
+scan_candidates() {
+    local spec s ip
+    if [ -n "${TD_SCAN:-}" ]; then
+        for spec in $TD_SCAN; do expand_spec "$spec"; done
+        return 0
+    fi
+    for s in $(local_subnets); do
+        case $s in 10.0.2.*) continue;; esac
+        expand_spec "$s"
+    done
+    for s in 192.168.0.0/24 192.168.1.0/24 192.168.2.0/24; do expand_spec "$s"; done
+}
+
+scan_lan() {
+    local found
+    found=$(scan_candidates | sort -u |
+        while IFS= read -r ip; do
+            [ -z "$ip" ] && continue
+            case " ${TD_EXCLUDE:-} " in *" $ip "*) continue;; esac
+            printf '%s\n' "$ip"
+        done |
+        xargs -r -P "$TD_SCAN_WORKERS" -n 1 timeout "$TD_SCAN_TIMEOUT" bash -c '
+            h=$2; p=$1
+            exec 3<>/dev/tcp/$h/$p 2>/dev/null || exit 1
+            printf "TD1 PING %s\n" "$$" >&3
+            IFS= read -r -t 1 l <&3 || { exec 3<&-; exit 1; }
+            exec 3<&- 2>/dev/null
+            case $l in "TD1 PONG "*) printf "%s:%s\n" "$h" "$p";; esac
+        ' _ "$TD_PORT" 2>/dev/null)
+    [ -n "$found" ] && printf '%s\n' "$found"
+}
+
+ping_remote() { # $1=host $2=port ; prints "host slots port version user role"
+    local host=$1 port=$2
+    timeout 6 bash -c '
+        exec 3<>/dev/tcp/$0/$1 2>/dev/null || exit 1
+        printf "TD1 PING %s\n" "$$" >&3
+        IFS= read -r -t 4 line <&3 || { exec 3<&-; exit 1; }
+        exec 3<&- 2>/dev/null
+        case $line in "TD1 PONG "*) printf "%s\n" "${line#TD1 PONG }";; *) exit 1;; esac
+    ' "$host" "$port"
+}
+
+probe_list() {
+    local h port
+    while IFS= read -r h; do
+        [ -z "$h" ] && continue
+        port=$TD_PORT
+        case $h in *:*) port=${h##*:}; h=${h%:*};; esac
+        ping_remote "$h" "$port" >/dev/null 2>&1 && printf '%s:%s\n' "$h" "$port"
+    done
+}
+
+discover() { # $1=1 forces a fresh scan
+    local force=${1:-0} found
+    if [ "$force" != 1 ] && [ -s "$TD_SLAVES_CACHE" ]; then
+        found=$(grep -v '^[[:space:]]*#' "$TD_SLAVES_CACHE" 2>/dev/null | probe_list)
+        if [ -n "$found" ]; then printf '%s\n' "$found"; return 0; fi
+    fi
+    log "scanning the LAN for workers on tcp/$TD_PORT (set TD_SCAN to narrow)"
+    found=$(scan_lan)
+    if [ -n "$found" ]; then
+        mkdir -p "$TD_CONFIG_DIR" 2>/dev/null
+        printf '%s\n' "$found" >"$TD_SLAVES_CACHE" 2>/dev/null
+        printf '%s\n' "$found"
+        return 0
+    fi
+    return 1
+}
+
+ensure_slaves() {
+    local list
+    list=$(slave_list)
+    [ -n "$list" ] && { printf '%s\n' "$list"; return 0; }
+    discover
+}
+
+enroll_worker() { # $1=host $2=port $3=secret
+    local host=$1 port=$2 secret=$3
+    timeout 5 bash -c '
+        exec 3<>/dev/tcp/$0/$1 2>/dev/null || exit 1
+        printf "TD1 ENROLL %s\n" "$2" >&3
+        IFS= read -r -t 3 l <&3 || { exec 3<&-; exit 1; }
+        exec 3<&- 2>/dev/null
+        case $l in "TD1 OK"*) exit 0;; *) exit 1;; esac
+    ' "$host" "$port" "$secret"
+}
+
+scan_and_cache() {
+    local found secret=''
+    found=$(scan_lan)
+    mkdir -p "$TD_CONFIG_DIR" 2>/dev/null
+    if [ -n "$found" ]; then
+        printf '%s\n' "$found" >"$TD_SLAVES_CACHE"
+    else
+        : >"$TD_SLAVES_CACHE"
+    fi
+    [ -s "$TD_SECRET_FILE" ] && secret=$(<"$TD_SECRET_FILE")
+    if [ "${TD_ROLE:-}" = master ] && [ -n "$secret" ] && [ -n "$found" ]; then
+        local h p
+        while IFS=: read -r h p; do
+            [ -n "$h" ] && enroll_worker "$h" "${p:-$TD_PORT}" "$secret" >/dev/null 2>&1 || true
+        done <<<"$found"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# one connection from the master
+handle_worker() {
+    mkdir -p "$TD_WORKDIR/jobs" "$TD_CONFIG_DIR" 2>/dev/null
+    exec 2>>"$TD_WORKDIR/jobs/handler.err"
+
+    local line _a _b nonce ts auth id tmo b64cwd cmdlen syncsize syncname
+    IFS= read -r -t 10 line || exit 1
+    case $line in
+        "TD1 PING "*)
+            printf 'TD1 PONG %s %s %s %s %s %s\n' \
+                "$(td_hostname)" "$(slots_for)" "$TD_PORT" "$VERSION" "$(td_user)" worker
+            exit 0
+            ;;
+        "TD1 ENROLL "*)
+            local s=${line#TD1 ENROLL }
+            if [ -s "$TD_SECRET_FILE" ]; then
+                [ "$(<"$TD_SECRET_FILE")" = "$s" ] || { printf 'TD1 ERR bad secret\n'; exit 1; }
+            else
+                [ "${TD_ENROLL:-1}" = 1 ] || { printf 'TD1 ERR not enrolled\n'; exit 1; }
+                ( umask 077; printf '%s\n' "$s" >"$TD_SECRET_FILE" )
+                log "enrolled: shared secret stored"
+            fi
+            printf 'TD1 OK\n'
+            exit 0
+            ;;
+        "TD1 JOB "*) ;;
+        *) printf 'TD1 ERR bad request\n'; exit 1 ;;
+    esac
+
+    read -r _a _b nonce ts auth id tmo b64cwd cmdlen syncsize syncname <<<"$line"
+    [ -n "${tmo:-}" ] || tmo=$TD_TIMEOUT
+    case $cmdlen in ''|*[!0-9]*) printf 'TD1 ERR bad cmdlen\n'; exit 1 ;; esac
+    case $syncsize in ''|*[!0-9]*) printf 'TD1 ERR bad syncsize\n'; exit 1 ;; esac
+
+    local cmdfile="$TD_WORKDIR/jobs/.cmd.$$"
+    local tarfile="$TD_WORKDIR/jobs/.sync.$$"
+    head -c "$cmdlen" >"$cmdfile" 2>/dev/null || { printf 'TD1 ERR short cmd\n'; exit 1; }
+    if [ "$syncsize" -gt 0 ]; then
+        head -c "$syncsize" >"$tarfile" 2>/dev/null || { printf 'TD1 ERR short sync\n'; exit 1; }
+    fi
+
+    local secret=''
+    [ -s "$TD_SECRET_FILE" ] && secret=$(<"$TD_SECRET_FILE")
+    if [ -z "$secret" ]; then
+        [ "${TD_ENROLL:-1}" = 1 ] || { printf 'TD1 ERR not enrolled\n'; exit 1; }
+        printf 'TD1 NEEDSECRET\n'
+        IFS= read -r -t 10 line || exit 1
+        case $line in
+            "TD1 SECRET "*) secret=${line#TD1 SECRET } ;;
+            *) printf 'TD1 ERR expected secret\n'; exit 1 ;;
+        esac
+        [ -n "$secret" ] || { printf 'TD1 ERR empty secret\n'; exit 1; }
+        ( umask 077; printf '%s\n' "$secret" >"$TD_SECRET_FILE" )
+        log "enrolled: shared secret stored"
+    fi
+
+    local data want
+    printf -v data 'v1\njob\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s' \
+        "$nonce" "$ts" "$id" "$tmo" "$b64cwd" "$cmdlen" "$syncsize" "$syncname"
+    want=$(hmac "$secret" "$data")
+    if [ "$auth" != "$want" ]; then
+        printf 'TD1 ERR bad auth\n'
+        exit 1
+    fi
+
+    local jobdir rundir out rc
+    if [ -n "${syncname:-}" ]; then
+        jobdir="$TD_WORKDIR/jobs/$syncname"
+        mkdir -p "$jobdir"
+        if [ "$syncsize" -gt 0 ]; then
+            local have
+            have=$(sha256_of "$tarfile")
+            if [ "$have" != "$(cat "$TD_WORKDIR/jobs/.$syncname.sha" 2>/dev/null)" ]; then
+                tar -xf "$tarfile" -C "$jobdir" 2>/dev/null ||
+                    { printf 'TD1 ERR bad tar\n'; exit 1; }
+                printf '%s\n' "$have" >"$TD_WORKDIR/jobs/.$syncname.sha"
+            fi
+        fi
+        rundir=$jobdir
+    else
+        jobdir="$TD_WORKDIR/jobs/$id"
+        mkdir -p "$jobdir"
+        rundir=$(printf '%s' "$b64cwd" | base64 -d 2>/dev/null)
+        [ -n "$rundir" ] && [ -d "$rundir" ] || rundir=$jobdir
+    fi
+
+    local cmd
+    cmd=$(cat "$cmdfile" 2>/dev/null)
+    [ -n "$cmd" ] || { printf 'TD1 ERR empty command\n'; exit 1; }
+    cmd=${cmd//\{dir\}/$rundir}
+
+    out="$jobdir/.out"
+    (
+        cd "$rundir" 2>/dev/null || cd "$jobdir"
+        exec timeout -k 5 "$tmo" bash -lc "$cmd"
+    ) >"$out" 2>&1
+    rc=$?
+
+    if [ -s "$out" ] && [ "$(tail -c 1 "$out" | od -An -tx1 | tr -d ' \n')" != "0a" ]; then
+        printf '\n' >>"$out"
+    fi
+
+    printf 'TD1 OK %s %s %s\n' "$nonce" "$(date +%s)" "$(hmac "$secret" "v1
+ok
+$nonce
+$id")"
+    cat "$out" 2>/dev/null
+    printf 'TD1 DONE %s %s\n' "$nonce" "$rc"
+
+    rm -f "$cmdfile" "$tarfile" 2>/dev/null
+    [ "${TD_KEEP:-0}" = 1 ] || [ -n "${syncname:-}" ] || rm -rf "$jobdir" 2>/dev/null
+    exit 0
+}
+
+# ---------------------------------------------------------------------------
+# one job to a worker (used by the master's run fan-out)
+run_remote() { # $1=host $2=port $3=cmd $4=cwd $5=tarfile $6=timeout ; prints stream, returns rc
+    local host=$1 port=$2 cmd=$3 cwd=$4 tarfile=$5 tmo=$6
+    local nonce ts auth id cmdlen syncsize synchash b64cwd hdr line rc=0 done=0
+
+    timeout 3 bash -c 'exec 3<>/dev/tcp/$0/$1' "$host" "$port" 2>/dev/null || return 1
+
+    nonce=$(openssl rand -hex 16)
+    ts=$(date +%s)
+    id="$$-$RANDOM"
+    cmdlen=$(printf '%s' "$cmd" | wc -c | tr -d ' ')
+    syncsize=0; synchash=
+    if [ -n "$tarfile" ] && [ -s "$tarfile" ]; then
+        syncsize=$(stat -c %s "$tarfile" 2>/dev/null || echo 0)
+        synchash=$(sha256_of "$tarfile")
+    fi
+    b64cwd=$(printf '%s' "$cwd" | base64 | tr -d '\n')
+    auth=$(hmac "$SECRET" "v1
+job
+$nonce
+$ts
+$id
+$tmo
+$b64cwd
+$cmdlen
+$syncsize
+$synchash")
+    hdr="TD1 JOB $nonce $ts $auth $id $tmo $b64cwd $cmdlen $syncsize $synchash"
+
+    exec 3<>"/dev/tcp/$host/$port" || return 1
+    printf '%s\n' "$hdr" >&3
+    printf '%s' "$cmd" >&3
+    [ "$syncsize" -gt 0 ] && cat "$tarfile" >&3
+
+    IFS= read -r -t "$((tmo + 60))" line <&3 || { exec 3<&- 2>/dev/null; return 1; }
+    if [ "$line" = "TD1 NEEDSECRET" ]; then
+        printf 'TD1 SECRET %s\n' "$SECRET" >&3
+        IFS= read -r -t "$((tmo + 60))" line <&3 || { exec 3<&- 2>/dev/null; return 1; }
+    fi
+    case $line in
+        "TD1 OK "*) ;;
+        "TD1 ERR "*) printf '%s\n' "${line#TD1 ERR }" >&2; exec 3<&- 2>/dev/null; return 1;;
+        *) printf '%s\n' "$line" >&2; exec 3<&- 2>/dev/null; return 1;;
+    esac
+
+    while IFS= read -r -t "$((tmo + 60))" line <&3; do
+        case $line in
+            "TD1 DONE $nonce "*) rc=${line##* }; done=1; break;;
+            *) printf '%s\n' "$line";;
+        esac
+    done
+    exec 3<&- 2>/dev/null
+    [ "$done" = 1 ] || return 1
+    return "$rc"
+}
+
+run_local() { # $1=cmd $2=cwd $3=timeout
+    local cmd=$1 dir=${2:-$TD_WORKDIR} tmo=${3:-$TD_TIMEOUT}
+    (
+        cd "$dir" 2>/dev/null || cd "$TD_WORKDIR"
+        timeout -k 5 "$tmo" nice -n "$TD_NICE" bash -lc "$cmd"
+    ) 2>&1
+}
+
+# ---------------------------------------------------------------------------
+# internal commands (run inside the container via `podman exec`)
+internal_status() {
+    load_secret
+    local list h port info hh ss pp vv uu rr
+    list=$(ensure_slaves)
+    printf '%-20s %-12s %6s %6s %s %s\n' HOST USER SLOTS PORT VERSION ROLE
+    printf '%-20s %-12s %6s %6s %s %s\n' \
+        "$(td_hostname)" "$(td_user)" "$(slots_for)" "$TD_PORT" "$VERSION" "${TD_ROLE:-worker}"
+    while IFS= read -r h; do
+        [ -z "$h" ] && continue
+        port=$TD_PORT
+        case $h in *:*) port=${h##*:}; h=${h%:*};; esac
+        if ! info=$(ping_remote "$h" "$port" 2>/dev/null); then
+            printf '%-20s %-12s %6s %6s %s\n' "$h" - - "$port" unreachable
+            continue
+        fi
+        read -r hh ss pp vv uu rr <<<"$info"
+        printf '%-20s %-12s %6s %6s %s %s\n' "$hh" "${uu:--}" "$ss" "$pp" "$vv" "${rr:--}"
+    done <<<"$list"
+    return 0
+}
+
+internal_scan() {
+    load_secret
+    discover 1 >/dev/null 2>&1 || true
+    internal_status
+}
+
+internal_env() {
+    load_secret
+    local list h port info hh ss pp vv uu rr hosts=()
+    list=$(ensure_slaves)
+    while IFS= read -r h; do
+        [ -z "$h" ] && continue
+        port=$TD_PORT
+        case $h in *:*) port=${h##*:}; h=${h%:*};; esac
+        info=$(ping_remote "$h" "$port" 2>/dev/null) || continue
+        read -r hh ss pp vv uu rr <<<"$info"
+        hosts+=("$h:$TD_DISTCC_PORT")
+    done <<<"$list"
+    hosts+=("127.0.0.1:$TD_DISTCC_PORT")
+    printf 'DISTCC_HOSTS="%s"\n' "${hosts[*]}"
+    printf 'export DISTCC_HOSTS\n'
+}
+
+internal_secret() {
+    load_secret
+    [ -n "$SECRET" ] && printf '%s\n' "$SECRET"
+    return 0
+}
+
+internal_join() {
+    local s
+    IFS= read -r s || true
+    [ -n "$s" ] || { log "error: empty secret"; return 1; }
+    mkdir -p "$TD_CONFIG_DIR"
+    ( umask 077; printf '%s\n' "$s" >"$TD_SECRET_FILE" )
+    log "secret stored"
+}
+
+internal_run() {
+    local local_run=0 cwd='' timeout_s=$TD_TIMEOUT hosts_filter='' quiet=0 sync_name=''
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --local) local_run=1; shift;;
+            --cwd) cwd=${2:-}; shift 2;;
+            --timeout) timeout_s=${2:-900}; shift 2;;
+            --hosts) hosts_filter=${2:-}; shift 2;;
+            --quiet) quiet=1; shift;;
+            --sync-name) sync_name=${2:-}; shift 2;;
+            --) shift; break;;
+            *) break;;
+        esac
+    done
+    local cmd="$*"
+    [ -n "$cmd" ] || { log "error: no command"; return 2; }
+
+    load_secret
+    local tarf='' jobdir='' syncsize=0 synchash=''
+    if [ -n "$sync_name" ]; then
+        tarf=$(mktemp /tmp/td-sync.XXXXXX.tar)
+        cat >"$tarf" 2>/dev/null || true
+        if [ -s "$tarf" ]; then
+            syncsize=$(stat -c %s "$tarf" 2>/dev/null || echo 0)
+            synchash=$(sha256_of "$tarf")
+            jobdir="$TD_WORKDIR/jobs/$sync_name"
+            mkdir -p "$jobdir"
+            local have want
+            have=$synchash
+            want=$(cat "$TD_CONFIG_DIR/sync.$sync_name.sha" 2>/dev/null)
+            if [ "$have" != "$want" ]; then
+                tar -xf "$tarf" -C "$jobdir" 2>/dev/null || { log "error: bad tar"; rm -f "$tarf"; return 1; }
+                printf '%s\n' "$have" >"$TD_CONFIG_DIR/sync.$sync_name.sha"
+            fi
+        fi
+    fi
+    [ -n "$cwd" ] || cwd=${jobdir:-$TD_WORKDIR}
+
+    local list
+    list=$(ensure_slaves)
+    local -a fhosts=()
+    [ -n "$hosts_filter" ] && IFS=',' read -r -a fhosts <<<"$hosts_filter"
+
+    local -a hosts=() ports=() names=() slots=() users=() roles=()
+    local h port info hh ss pp vv uu rr total=0
+    while IFS= read -r h; do
+        [ -z "$h" ] && continue
+        port=$TD_PORT
+        case $h in *:*) port=${h##*:}; h=${h%:*};; esac
+        if [ ${#fhosts[@]} -gt 0 ]; then
+            local ok=0 f
+            for f in "${fhosts[@]}"; do
+                [ "$f" = "$h" ] || [ "$f" = "$h:$port" ] && ok=1
+            done
+            [ "$ok" = 1 ] || continue
+        fi
+        info=$(ping_remote "$h" "$port" 2>/dev/null) || { log "worker $h:$port is unreachable"; continue; }
+        read -r hh ss pp vv uu rr <<<"$info"
+        hosts+=("$h"); ports+=("$port"); names+=("$hh"); slots+=("$ss"); users+=("${uu:-}"); roles+=("${rr:-}")
+        total=$((total + ss))
+    done <<<"$list"
+
+    if [ "$local_run" = 1 ]; then total=$((total + $(slots_for))); fi
+    if [ ${#hosts[@]} -eq 0 ] && [ "$local_run" = 0 ]; then
+        log "no workers selected"
+        [ -n "$tarf" ] && rm -f "$tarf"
+        return 2
+    fi
+    if [ ${#hosts[@]} -gt 0 ] && [ -z "$SECRET" ]; then
+        log "error: not enrolled; start the master first or run 'join <secret>'"
+        [ -n "$tarf" ] && rm -f "$tarf"
+        return 2
+    fi
+
+    local tmp; tmp=$(mktemp -d /tmp/td-run.XXXXXX)
+    local i
+    for i in "${!hosts[@]}"; do
+        local rcmd
+        rcmd=$(render "$cmd" "${names[$i]}" "${slots[$i]}" "$total" "" "${users[$i]}")
+        (
+            local rc=0 out
+            out=$(run_remote "${hosts[$i]}" "${ports[$i]}" "$rcmd" "$cwd" "$tarf" "$timeout_s" 2>&1) || rc=$?
+            printf '%s\n' "$out" >"$tmp/$i"
+            printf '%s\n' "$rc" >"$tmp/$i.rc"
+        ) &
+    done
+    if [ "$local_run" = 1 ]; then
+        local lcmd
+        lcmd=$(render "$cmd" "$(td_hostname)" "$(slots_for)" "$total" "$cwd" "$(td_user)")
+        (
+            local rc=0
+            run_local "$lcmd" "$cwd" "$timeout_s" >"$tmp/local" 2>&1 || rc=$?
+            printf '%s\n' "$rc" >"$tmp/local.rc"
+        ) &
+    fi
+    wait
+
+    local worst=0 rc
+    for i in "${!hosts[@]}"; do
+        rc=$(cat "$tmp/$i.rc" 2>/dev/null || echo 1)
+        if [ "$quiet" = 1 ] && [ "$rc" -eq 0 ]; then continue; fi
+        local label=${names[$i]}
+        [ -n "${users[$i]:-}" ] && label="$label (${users[$i]})"
+        printf '===== %s exit=%s =====\n' "$label" "$rc"
+        cat "$tmp/$i" 2>/dev/null
+        printf '\n'
+        [ "$rc" -ne 0 ] && worst=1
+    done
+    if [ "$local_run" = 1 ]; then
+        rc=$(cat "$tmp/local.rc" 2>/dev/null || echo 1)
+        if [ "$quiet" = 1 ] && [ "$rc" -eq 0 ]; then :; else
+            printf '===== local exit=%s =====\n' "$rc"
+            cat "$tmp/local" 2>/dev/null
+            printf '\n'
+        fi
+        [ "$rc" -ne 0 ] && worst=1
+    fi
+    rm -rf "$tmp"
+    [ -n "$tarf" ] && rm -f "$tarf"
+    return "$worst"
+}
+
+internal_build() {
+    local cwd='' timeout_s=$TD_TIMEOUT hosts_filter='' quiet=0 sync_name=''
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --cwd) cwd=${2:-}; shift 2;;
+            --timeout) timeout_s=${2:-900}; shift 2;;
+            --hosts) hosts_filter=${2:-}; shift 2;;
+            --quiet) quiet=1; shift;;
+            --sync-name) sync_name=${2:-}; shift 2;;
+            --) shift; break;;
+            *) break;;
+        esac
+    done
+    local cmd="$*"
+    [ -n "$cmd" ] || { log "error: no command"; return 2; }
+
+    local tarf='' jobdir=''
+    if [ -n "$sync_name" ]; then
+        tarf=$(mktemp /tmp/td-sync.XXXXXX.tar)
+        cat >"$tarf" 2>/dev/null || true
+        if [ -s "$tarf" ]; then
+            jobdir="$TD_WORKDIR/jobs/$sync_name"
+            mkdir -p "$jobdir"
+            local have want
+            have=$(sha256_of "$tarf")
+            want=$(cat "$TD_CONFIG_DIR/sync.$sync_name.sha" 2>/dev/null)
+            if [ "$have" != "$want" ]; then
+                tar -xf "$tarf" -C "$jobdir" 2>/dev/null || { log "error: bad tar"; rm -f "$tarf"; return 1; }
+                printf '%s\n' "$have" >"$TD_CONFIG_DIR/sync.$sync_name.sha"
+            fi
+        fi
+    fi
+    [ -n "$cwd" ] || cwd=${jobdir:-$TD_WORKDIR}
+
+    local list
+    list=$(ensure_slaves)
+    local -a fhosts=()
+    [ -n "$hosts_filter" ] && IFS=',' read -r -a fhosts <<<"$hosts_filter"
+
+    local -a dhosts=()
+    local h port info hh ss pp vv uu rr total=0
+    while IFS= read -r h; do
+        [ -z "$h" ] && continue
+        port=$TD_PORT
+        case $h in *:*) port=${h##*:}; h=${h%:*};; esac
+        if [ ${#fhosts[@]} -gt 0 ]; then
+            local ok=0 f
+            for f in "${fhosts[@]}"; do
+                [ "$f" = "$h" ] || [ "$f" = "$h:$port" ] && ok=1
+            done
+            [ "$ok" = 1 ] || continue
+        fi
+        info=$(ping_remote "$h" "$port" 2>/dev/null) || { log "worker $h:$port is unreachable"; continue; }
+        read -r hh ss pp vv uu rr <<<"$info"
+        dhosts+=("$h:$TD_DISTCC_PORT")
+        total=$((total + ss))
+    done <<<"$list"
+    total=$((total + $(slots_for)))
+    dhosts+=("127.0.0.1:$TD_DISTCC_PORT")
+
+    local hosts_str
+    hosts_str=$(printf '%s ' "${dhosts[@]}")
+    hosts_str=${hosts_str% }
+    local rcmd
+    rcmd=$(render "$cmd" "$(td_hostname)" "$(slots_for)" "$total" "$cwd" "$(td_user)")
+    [ "$quiet" = 1 ] || log "DISTCC_HOSTS=$hosts_str total_slots=$total dir=$cwd"
+    (
+        cd "$cwd" 2>/dev/null || cd "$TD_WORKDIR"
+        DISTCC_HOSTS="$hosts_str" \
+        DISTCC_DIR="${DISTCC_DIR:-$TD_WORKDIR/.distcc}" \
+        CC="${CC:-$TD_CC}" CXX="${CXX:-$TD_CXX}" \
+        timeout -k 5 "$timeout_s" nice -n "$TD_NICE" bash -lc "$rcmd"
+    ) 2>&1
+    local rc=$?
+    [ -n "$tarf" ] && rm -f "$tarf"
+    return "$rc"
+}
+
+internal_dispatch() {
+    local sub=${1:-}
+    shift || true
+    case $sub in
+        status) internal_status "$@";;
+        scan) internal_scan "$@";;
+        env) internal_env "$@";;
+        run) internal_run "$@";;
+        build) internal_build "$@";;
+        secret) internal_secret;;
+        join) internal_join;;
+        *) die "unknown internal command: $sub";;
+    esac
+}
+
+# ---------------------------------------------------------------------------
+# daemon
+start_distccd() { # $1=listen address
+    command -v distccd >/dev/null 2>&1 || { log "error: distccd not found in the image"; return 1; }
+    mkdir -p "$TD_WORKDIR/jobs" 2>/dev/null
+    distccd --daemon --no-detach --listen "$1" --port "$TD_DISTCC_PORT" \
+        --allow 127.0.0.1 --allow 10.0.0.0/8 --allow 172.16.0.0/12 --allow 192.168.0.0/16 \
+        --jobs "$(slots_for)" --nice "$TD_NICE" \
+        >>"$TD_WORKDIR/jobs/distccd.log" 2>&1 &
+    log "distccd on $1:$TD_DISTCC_PORT (jobs=$(slots_for))"
+}
+
+scanner_loop() {
+    while :; do
+        scan_and_cache || true
+        sleep "$TD_SCAN_INTERVAL"
+    done
+}
+
+hold() {
+    trap 'exit 0' TERM INT
+    while :; do
+        sleep 3600 &
+        wait $!
+    done
+}
+
+daemon_worker() {
+    mkdir -p "$TD_WORKDIR/jobs" "$TD_CONFIG_DIR" 2>/dev/null
+    apply_firewall || die "refusing to run without the LAN-only firewall (TD_LAN_ONLY=0 to override)"
+    start_distccd 0.0.0.0 || true
+    exec socat "TCP4-LISTEN:$TD_PORT,fork,reuseaddr" "SYSTEM:bash $SELF --handle-worker"
+}
+
+daemon_master() {
+    mkdir -p "$TD_WORKDIR/jobs" "$TD_CONFIG_DIR" 2>/dev/null
+    load_secret
+    start_distccd 127.0.0.1 || true
+    scanner_loop &
+    hold
+}
+
+daemon() {
+    case ${TD_ROLE:-auto} in
+        master) daemon_master;;
+        worker) daemon_worker;;
+        *) die "TD_ROLE must be master or worker (got '${TD_ROLE:-}')";;
+    esac
+}
+
+# ---------------------------------------------------------------------------
+# host commands
+ensure_image() {
+    podman image exists "$TD_IMAGE" 2>/dev/null && return 0
+    local cf=$SELF_DIR/Containerfile
+    [ -r "$cf" ] || die "image '$TD_IMAGE' not found and no Containerfile in $SELF_DIR"
+    log "image '$TD_IMAGE' not found: building it now (needs internet)"
+    podman build -t "$TD_IMAGE" -f "$cf" "$SELF_DIR" ||
+        die "build failed. Build elsewhere and load it with podman save/load"
+    log "image ready"
+}
+
+require_running() {
+    podman container exists "$TD_CONTAINER_NAME" 2>/dev/null ||
+        die "container '$TD_CONTAINER_NAME' is not running; run: $0 up"
+    podman container inspect -f '{{.State.Running}}' "$TD_CONTAINER_NAME" 2>/dev/null |
+        grep -q true ||
+        die "container '$TD_CONTAINER_NAME' is not running; run: $0 up"
+}
+
+wait_ready() { # $1=role
+    local role=$1 i=0
+    if [ "$role" = master ]; then
+        while [ "$i" -lt 60 ]; do
+            podman exec "$TD_CONTAINER_NAME" test -f "$TD_SLAVES_CACHE" 2>/dev/null && return 0
+            sleep 1; i=$((i + 1))
+        done
+        return 1
+    fi
+    while [ "$i" -lt 30 ]; do
+        ping_remote 127.0.0.1 "$TD_PORT" >/dev/null 2>&1 && return 0
+        sleep 1; i=$((i + 1))
+    done
+    return 1
+}
+
+cmd_up() {
+    local role='' name='' scan='' cpu='' port='' distcc_port='' lan_only=1 quiet=0
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --master) role=master; shift;;
+            --worker) role=worker; shift;;
+            --cpu) cpu=${2:-100}; shift 2;;
+            --name) name=${2:-}; shift 2;;
+            --scan) scan=${2:-}; shift 2;;
+            --port) port=${2:-47824}; shift 2;;
+            --distcc-port) distcc_port=${2:-3632}; shift 2;;
+            --no-lan-only) lan_only=0; shift;;
+            --quiet) quiet=1; shift;;
+            -h|--help) usage; exit 0;;
+            *) die "unknown option for up: $1";;
+        esac
+    done
+    [ -n "$role" ] || role=$(detect_role)
+    [ -n "$cpu" ] && TD_CPU=$cpu
+    [ -n "$name" ] && TD_NAME=$name
+    [ -n "$scan" ] && TD_SCAN=$scan
+    [ -n "$port" ] && TD_PORT=$port
+    [ -n "$distcc_port" ] && TD_DISTCC_PORT=$distcc_port
+    [ "$lan_only" = 1 ] || TD_LAN_ONLY=0
+    [ "$quiet" = 1 ] && TD_QUIET=1
+    [[ $TD_CPU =~ ^[0-9]+$ ]] && [ "$TD_CPU" -ge 1 ] && [ "$TD_CPU" -le 100 ] ||
+        die "CPU percent must be 1-100 (got '$TD_CPU')"
+    [ -n "$TD_NAME" ] || TD_NAME=$(hostname 2>/dev/null || cat /etc/hostname 2>/dev/null || echo localhost)
+    TD_EXCLUDE=${TD_EXCLUDE:-$(lan_ips)}
+
+    command -v podman >/dev/null 2>&1 || die "podman not found"
+    ensure_image
+    podman volume exists "$TD_VOLUME" 2>/dev/null || podman volume create "$TD_VOLUME" >/dev/null
+
+    local -a cpus=()
+    if [ "$TD_CPU" -lt 100 ]; then
+        local c
+        c=$(awk -v n="$(nproc_eff)" -v p="$TD_CPU" 'BEGIN{printf "%.2f", n*p/100}')
+        cpus=(--cpus "$c")
+    fi
+
+    local -a net=()
+    if [ "$role" = worker ]; then
+        net=(--network=pasta --cap-add=NET_ADMIN
+             -p "$TD_PORT:$TD_PORT" -p "$TD_DISTCC_PORT:$TD_DISTCC_PORT")
+    else
+        net=(--network=host)
+    fi
+
+    log "starting $role container '$TD_CONTAINER_NAME' (image $TD_IMAGE, volume $TD_VOLUME)"
+    podman run -d --rm --replace \
+        --name "$TD_CONTAINER_NAME" \
+        "${net[@]}" \
+        --userns=keep-id \
+        --security-opt label=disable \
+        --security-opt no-new-privileges \
+        "${cpus[@]}" \
+        -v "$TD_VOLUME:$TD_WORKDIR:Z" \
+        -v "$SELF:/opt/recomp-farm/recomp-farm.sh:ro,Z" \
+        -w "$TD_WORKDIR" \
+        -e HOME="$TD_WORKDIR" \
+        -e TD_IN_CONTAINER=1 \
+        -e TD_ROLE="$role" \
+        -e TD_NAME="$TD_NAME" \
+        -e TD_USER="$TD_USER" \
+        -e TD_CPU="$TD_CPU" \
+        -e TD_PORT="$TD_PORT" \
+        -e TD_DISTCC_PORT="$TD_DISTCC_PORT" \
+        -e TD_WORKDIR="$TD_WORKDIR" \
+        -e TD_CONFIG_DIR="$TD_CONFIG_DIR" \
+        -e TD_CONFIG_FILE="$TD_CONFIG_FILE" \
+        -e TD_SECRET_FILE="$TD_SECRET_FILE" \
+        -e TD_SLAVES_FILE="$TD_SLAVES_FILE" \
+        -e TD_SLAVES_CACHE="$TD_SLAVES_CACHE" \
+        -e TD_SLAVES="$TD_SLAVES" \
+        -e TD_LAN_ONLY="$TD_LAN_ONLY" \
+        -e TD_ENROLL="$TD_ENROLL" \
+        -e TD_TIMEOUT="$TD_TIMEOUT" \
+        -e TD_KEEP="$TD_KEEP" \
+        -e TD_SCAN="$TD_SCAN" \
+        -e TD_SCAN_TIMEOUT="$TD_SCAN_TIMEOUT" \
+        -e TD_SCAN_WORKERS="$TD_SCAN_WORKERS" \
+        -e TD_SCAN_INTERVAL="$TD_SCAN_INTERVAL" \
+        -e TD_EXCLUDE="$TD_EXCLUDE" \
+        -e TD_NICE="$TD_NICE" \
+        -e TD_CC="$TD_CC" \
+        -e TD_CXX="$TD_CXX" \
+        -e TD_QUIET="$TD_QUIET" \
+        -e TD_CONTAINER_NAME="$TD_CONTAINER_NAME" \
+        -e TD_IMAGE="$TD_IMAGE" \
+        -e TD_VOLUME="$TD_VOLUME" \
+        -e TD_SELF="$SELF" \
+        -e TD_VERSION="$VERSION" \
+        "$TD_IMAGE" bash /opt/recomp-farm/recomp-farm.sh --daemon >/dev/null ||
+        die "podman run failed"
+
+    log "container started; waiting for readiness"
+    if wait_ready "$role"; then
+        log "ready ($role)"
+    else
+        log "warning: not ready yet; check '$0 logs'"
+        return 1
+    fi
+}
+
+cmd_down() {
+    if podman container exists "$TD_CONTAINER_NAME" 2>/dev/null; then
+        podman stop -t 5 "$TD_CONTAINER_NAME" >/dev/null 2>&1 &&
+            log "stopped" || log "could not stop"
+    else
+        log "not running"
+    fi
+}
+
+cmd_status() {
+    require_running
+    podman exec "$TD_CONTAINER_NAME" bash /opt/recomp-farm/recomp-farm.sh --internal status
+}
+
+cmd_scan() {
+    require_running
+    podman exec "$TD_CONTAINER_NAME" bash /opt/recomp-farm/recomp-farm.sh --internal scan
+}
+
+cmd_env() {
+    require_running
+    podman exec "$TD_CONTAINER_NAME" bash /opt/recomp-farm/recomp-farm.sh --internal env
+}
+
+cmd_secret() {
+    require_running
+    podman exec "$TD_CONTAINER_NAME" bash /opt/recomp-farm/recomp-farm.sh --internal secret
+}
+
+cmd_join() {
+    require_running
+    local s=${1:-}
+    if [ -z "$s" ]; then IFS= read -r s; fi
+    [ -n "$s" ] || die "usage: $0 join <secret>"
+    printf '%s\n' "$s" |
+        podman exec -i "$TD_CONTAINER_NAME" bash /opt/recomp-farm/recomp-farm.sh --internal join
+}
+
+cmd_logs() {
+    podman logs --tail "${1:-200}" "$TD_CONTAINER_NAME"
+}
+
+cmd_ps() {
+    podman ps -a --filter "name=$TD_CONTAINER_NAME"
+}
+
+_cmd_fanout() { # $1=run|build
+    local sub=$1; shift
+    require_running
+    local sync_src='' no_sync=0 cwd='' local_run=0 timeout_s=$TD_TIMEOUT hosts='' quiet=0
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --sync) sync_src=${2:-}; shift 2;;
+            --no-sync) no_sync=1; shift;;
+            --cwd) cwd=${2:-}; shift 2;;
+            --local) local_run=1; shift;;
+            --timeout) timeout_s=${2:-900}; shift 2;;
+            --hosts) hosts=${2:-}; shift 2;;
+            --quiet) quiet=1; shift;;
+            --) shift; break;;
+            *) break;;
+        esac
+    done
+    local cmd="$*"
+    [ -n "$cmd" ] || die "no command. Usage: $0 $sub -- <command>"
+    if [ "$sub" = build ] && [ -z "$sync_src" ] && [ "$no_sync" = 0 ]; then
+        sync_src=.
+    fi
+    local -a iargs=(--internal "$sub")
+    [ "$sub" = run ] && [ "$local_run" = 1 ] && iargs+=(--local)
+    [ -n "$cwd" ] && iargs+=(--cwd "$cwd")
+    [ -n "$hosts" ] && iargs+=(--hosts "$hosts")
+    [ "$quiet" = 1 ] && iargs+=(--quiet)
+    iargs+=(--timeout "$timeout_s")
+
+    if [ -n "$sync_src" ]; then
+        [ -d "$sync_src" ] || die "--sync: not a directory: $sync_src"
+        local base
+        base=$(basename "$(readlink -f "$sync_src")")
+        iargs+=(--sync-name "$base")
+        local tarf
+        tarf=$(mktemp /tmp/td-sync.XXXXXX.tar)
+        ( cd "$sync_src" && tar -cf "$tarf" . ) || { rm -f "$tarf"; die "could not tar $sync_src"; }
+        podman exec -i "$TD_CONTAINER_NAME" bash /opt/recomp-farm/recomp-farm.sh "${iargs[@]}" -- "$cmd" <"$tarf"
+        local rc=$?
+        rm -f "$tarf"
+        return "$rc"
+    fi
+    podman exec "$TD_CONTAINER_NAME" bash /opt/recomp-farm/recomp-farm.sh "${iargs[@]}" -- "$cmd"
+}
+
+cmd_run() { _cmd_fanout run "$@"; }
+cmd_build() { _cmd_fanout build "$@"; }
+
+# ---------------------------------------------------------------------------
+usage() {
+    cat >&2 <<'EOF'
+recomp-farm.sh - one script, one background container per machine.
+
+The role is detected from the network (GNOME Boxes NAT = master); override
+with --master or --worker.  With no arguments it starts the daemon.
+
+  ./recomp-farm.sh [--cpu N]            # same as: up [--cpu N]
+  ./recomp-farm.sh up [--master|--worker] [--cpu N] [--name NAME]
+                      [--scan "CIDR ..."] [--port N] [--distcc-port N]
+                      [--no-lan-only] [--quiet]
+  ./recomp-farm.sh down
+  ./recomp-farm.sh status
+  ./recomp-farm.sh scan
+  ./recomp-farm.sh env
+  ./recomp-farm.sh build [--sync DIR|--no-sync] [--cwd DIR] [--hosts LIST]
+                         [--timeout SEC] [--quiet] -- <command>
+  ./recomp-farm.sh run   [--sync DIR] [--cwd DIR] [--local] [--hosts LIST]
+                         [--timeout SEC] [--quiet] -- <command>
+  ./recomp-farm.sh logs [LINES]
+  ./recomp-farm.sh secret
+  ./recomp-farm.sh join <secret>
+  ./recomp-farm.sh ps
+
+The container is named "recomp-farm" and is visible with `podman ps -a`.
+`build` syncs the current directory by default; `run` does not.
+
+Placeholders in <command>:
+  {slots}        cores of that node (capped by its CPU limit)
+  {total_slots}  sum of all cores
+  {dir}          working directory on that node
+  {host}         node name
+  {user}         user running the node
+
+Examples:
+  ./recomp-farm.sh up
+  ./recomp-farm.sh status
+  ./recomp-farm.sh build -- make -j{total_slots}
+  ./recomp-farm.sh run -- 'uname -a; nproc'
+  ./recomp-farm.sh run --local -- 'uname -a'
+EOF
+}
+
+# ---------------------------------------------------------------------------
+# main
+case ${1:-} in
+    --daemon) shift; daemon;;
+    --handle-worker) shift; handle_worker;;
+    --internal) shift; internal_dispatch "$@";;
+    -h|--help|help) usage;;
+    '') cmd_up;;
+    [0-9]*) cmd_up --cpu "$1";;
+    up) shift; cmd_up "$@";;
+    down) shift; cmd_down "$@";;
+    status) shift; cmd_status "$@";;
+    scan) shift; cmd_scan "$@";;
+    env) shift; cmd_env "$@";;
+    run) shift; cmd_run "$@";;
+    build) shift; cmd_build "$@";;
+    logs) shift; cmd_logs "$@";;
+    secret) shift; cmd_secret "$@";;
+    join) shift; cmd_join "$@";;
+    ps) shift; cmd_ps "$@";;
+    *) die "unknown command '$1' (try --help)";;
+esac

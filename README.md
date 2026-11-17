@@ -19,6 +19,32 @@ juegos. Un `master.sh` manda comandos a N `slave.sh` y devuelve los logs.
 
 ---
 
+## 0. Script unificado (recomendado)
+
+`recomp-farm.sh` reemplaza a `master.sh` + `slave.sh` con un solo comando y un
+contenedor persistente por máquina.
+
+```bash
+# en cada máquina de la LAN (worker)
+bash recomp-farm.sh 60
+
+# en la VM (master, detectado por la red 10.0.2.0/24)
+bash recomp-farm.sh 60
+
+# desde la VM
+bash recomp-farm.sh status
+bash recomp-farm.sh build -- make -j{total_slots}
+bash recomp-farm.sh run -- 'uname -a'
+bash recomp-farm.sh down
+```
+
+El rol se autodetecta: la VM con NAT (10.0.2.0/24, gateway 10.0.2.2) es el
+master y escanea la LAN; el resto son workers que sólo escuchan. Se puede forzar
+con `--master` / `--worker`. El contenedor se llama `recomp-farm` y se ve con
+`podman ps -a`.
+
+---
+
 ## 1. Arquitectura
 
 ```
