@@ -26,7 +26,7 @@ VERSION=3.0.0
 
 # ---------------------------------------------------------------------------
 # configuration (all overridable by environment or --flags)
-TD_IMAGE=${TD_IMAGE:-localhost/podman-distcc:alpine}
+TD_IMAGE=${TD_IMAGE:-localhost/recomp-farm:arch}
 TD_VOLUME=${TD_VOLUME:-recomp-farm-workspace}
 TD_WORKDIR=${TD_WORKDIR:-/workspace}
 TD_CONFIG_DIR=${TD_CONFIG_DIR:-$TD_WORKDIR/.config}

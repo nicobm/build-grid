@@ -14,8 +14,9 @@ juegos. Un `master.sh` manda comandos a N `slave.sh` y devuelve los logs.
   corriendo `slave.sh` aparecen solas (y quedan cacheadas).
 - El límite de CPU lo elegís vos al lanzar el script.
 
-> El repositorio se va a renombrar a **podman-distcc**. Los nombres internos
-> (imagen, volúmenes, `~/.config/podman-distcc`) ya usan ese nombre.
+> El proyecto se renombró de **podman-distcc** a **recomp-farm**. El script, el
+> contenedor y los volúmenes usan `recomp-farm`; la imagen es
+> `localhost/recomp-farm:arch`.
 
 ---
 
@@ -75,12 +76,12 @@ estado que se caiga ni reconexiones con backoff.
 
 | | slave | master |
 |---|---|---|
-| filesystem | sólo el volumen `podman-distcc-slave-workspace` en `/workspace` | sólo el volumen `podman-distcc-master-workspace` en `/workspace` |
+| filesystem | sólo el volumen `recomp-farm-workspace` en `/workspace` | el mismo volumen `recomp-farm-workspace` en `/workspace` |
 | red | `pasta` + nftables: sólo RFC1918 | `--network=host` (sale a la LAN; no publica puertos) |
 | internet | **no** | no lo necesita, pero no está bloqueado |
 | usuario | rootless, `--userns=keep-id` | rootless, `--userns=keep-id` |
 
-El script se monta **read-only** en `/opt/podman-distcc/`; es el único archivo
+El script se monta **read-only** en `/opt/recomp-farm/`; es el único archivo
 del host que ve el contenedor.
 
 ### Descubrimiento
@@ -104,34 +105,39 @@ Si tu LAN no está en los rangos comunes, decilo una vez con `TD_SCAN` o
 
 ### 2.1 Imagen (una sola vez, único paso con internet)
 
-En **todas** las máquinas (master y slaves) no hay que hacer nada especial: la
-primera vez que corras `./master.sh` o `./slave.sh`, si la imagen no existe, el
-script la construye solo:
+En **todas** las máquinas (master y workers) no hay que hacer nada especial: la
+primera vez que corras `./recomp-farm.sh`, si la imagen no existe, el script la
+construye solo:
 
 ```bash
-podman build -t localhost/podman-distcc:alpine -f Containerfile .
+podman build -t localhost/recomp-farm:arch -f Containerfile .
 ```
 
 Podés correrlo a mano si querés ver el progreso, pero es opcional.
 
-La imagen es **Alpine latest** (el último *stable*, no `edge`). Trae bash, socat,
-openssl, nftables, coreutils, util-linux y el toolchain (`build-base`, `make`,
-`cmake`, `distcc`).
+La imagen es **Arch Linux latest**. Trae bash, socat, openssl, nftables,
+iproute2, coreutils, util-linux y el toolchain (`base-devel`, `gcc`, `make`,
+`cmake`, `distcc`) más **zig 0.17.1** del repo `extra`. Arch es *rolling*: si
+reconstruís la imagen más adelante, zig puede venir en una versión más nueva;
+lo importante es que todos los nodos usen la misma imagen.
+
+Arch usa **glibc** (igual que Fedora/Debian), no musl como Alpine, así que los
+objetos de distcc son compatibles con el host y entre nodos.
 
 Sin internet en esa máquina: construila en otra y pasala con
 
 ```bash
-podman save localhost/podman-distcc:alpine | ssh slave podman load
+podman save localhost/recomp-farm:arch | ssh worker podman load
 ```
 
 ### 2.2 Master (VM de GNOME Boxes)
 
 ```bash
-cd ~/podman-distcc
+cd ~/recomp-farm
 ./master.sh status
 ```
 
-Nada más. Crea el volumen `podman-distcc-master-workspace`, genera el secreto en
+Nada más. Crea el volumen `recomp-farm-workspace`, genera el secreto en
 `/workspace/.config/secret`, escanea la LAN y lista los slaves que encuentre.
 No hay contenedor persistente ni hub: cada invocación es un contenedor efímero
 que sale a hablar con los slaves.
@@ -145,8 +151,8 @@ Para forzar un escaneo nuevo (ignorando la caché):
 El secreto y la caché viven en el volumen, no en el host:
 
 ```bash
-podman run --rm -v podman-distcc-master-workspace:/workspace:Z \
-    localhost/podman-distcc:alpine cat /workspace/.config/slaves.cache
+podman run --rm -v recomp-farm-workspace:/workspace:Z \
+    localhost/recomp-farm:arch cat /workspace/.config/slaves.cache
 ```
 
 Si querés que el master vea tu árbol de trabajo (para `--sync` o `--local`),
@@ -159,11 +165,11 @@ TD_MOUNT=$PWD ./master.sh run --sync . -- make -j{slots}
 ### 2.3 Slaves (fierro pelado, sin Boxes)
 
 ```bash
-cd ~/podman-distcc
+cd ~/recomp-farm
 ./slave.sh
 ```
 
-Crea el volumen `podman-distcc-slave-workspace`, aplica el firewall LAN-only,
+Crea el volumen `recomp-farm-workspace`, aplica el firewall LAN-only,
 se queda escuchando en `tcp/47824` y se enrola solo con el primer master que lo
 contacte (guarda el secreto).
 
@@ -250,9 +256,9 @@ Cómo se aplica, en orden de preferencia:
 2. `cpulimit` (si está instalado).
 3. `taskset` (fallback: fija la cantidad de cores equivalente).
 
-En Alpine el límite cae en `taskset` (no hay systemd dentro del contenedor), que
-es exacto en cantidad de cores. Además `{slots}` se calcula con el mismo
-porcentaje (`nproc * pct / 100`), así que `make -j{slots}` no sobre-suscribe.
+En el contenedor Arch (mínimo, sin systemd) el límite cae en `taskset`, que es
+exacto en cantidad de cores. Además `{slots}` se calcula con el mismo porcentaje
+(`nproc * pct / 100`), así que `make -j{slots}` no sobre-suscribe.
 
 ---
 
@@ -301,9 +307,10 @@ Es la única forma de acelerar *una* compilación. Pero:
 - Necesita llegar al `distccd` de cada slave (puerto 3632). Como el master ya
   sale hacia los slaves, alcanza con publicar `-p 3632:3632` en el slave
   (`./slave.sh --distccd`).
-- Todos los nodos necesitan **el mismo compilador y la misma libc**. Alpine
-  (musl) y Fedora (glibc) no son intercambiables: un `.o` compilado en Alpine no
-  linkea contra glibc.
+- Todos los nodos necesitan **el mismo compilador y la misma libc**. Ahora todos
+  usan la misma imagen Arch (glibc), así que un `.o` compilado por `distccd` en
+  cualquier worker linkea igual en el master. Un host con otra libc o distinta
+  versión de gcc no es intercambiable.
 - No acelera el link final, ni el empaquetado, ni los tests.
 
 Por eso el diseño es híbrido:
@@ -371,7 +378,7 @@ ss -ltnp | grep 47824       # en el slave: el listener
 
 | Síntoma | Causa / solución |
 |---|---|
-| El build de la imagen falla | Esa máquina no tiene internet. Construila en otra y pasala con `podman save ... \| podman load`, o corré `podman build -t localhost/podman-distcc:alpine -f Containerfile .` a mano. |
+| El build de la imagen falla | Esa máquina no tiene internet. Construila en otra y pasala con `podman save ... \| podman load`, o corré `podman build -t localhost/recomp-farm:arch -f Containerfile .` a mano. |
 | `could not install the LAN-only firewall` | El contenedor necesita `--cap-add=NET_ADMIN` (ya está en el script). Si tu podman no lo permite, `TD_LAN_ONLY=0`. |
 | `no slaves found` | El master no ve el puerto 47824. Revisá el firewall del slave y probá `TD_SLAVES=<ip> ./master.sh status` o `TD_SCAN="192.168.5.0/24" ./master.sh discover`. |
 | `master rejected us: TD1 ERR bad auth` | Secretos distintos. Borrá `/workspace/.config/secret` en el slave y reiniciá (se re-enrola). |
@@ -405,9 +412,8 @@ TD_NO_CONTAINER=1 TD_CONFIG_DIR=/tmp/tdcfg \
 ## 11. Archivos
 
 ```
-master.sh              master: escaneo de LAN + protocolo + CLI
-slave.sh               worker: escucha en tcp/47824, enrola y ejecuta
-Containerfile          imagen Alpine latest (podman rootless)
+recomp-farm.sh         script único: master/worker autodetectado + CLI
+Containerfile          imagen Arch Linux con zig 0.17.1 (podman rootless)
 config.example.env     plantilla de configuración (opcional)
 tests/                 suite end-to-end (pendiente de reescribir)
 ```
