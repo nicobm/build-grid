@@ -235,10 +235,16 @@ expand_spec() { # a.b.c.0/24 | a.b.c.d | a.b.c.d-e
 }
 
 scan_candidates() {
-    local spec s ip
+    local spec s ip out any=0
     if [ -n "${TD_SCAN:-}" ]; then
-        for spec in $TD_SCAN; do expand_spec "$spec"; done
-        return 0
+        for spec in $TD_SCAN; do
+            out=$(expand_spec "$spec")
+            [ -n "$out" ] || continue
+            printf '%s\n' "$out"
+            any=1
+        done
+        [ "$any" = 1 ] && return 0
+        log "warning: TD_SCAN='$TD_SCAN' produced no candidates; using auto-scan"
     fi
     for s in $(local_subnets); do
         case $s in 10.0.2.*) continue;; esac
@@ -263,6 +269,11 @@ scan_lan() {
             exec 3<&- 2>/dev/null
             case $l in "TD1 PONG "*) printf "%s:%s\n" "$h" "$p";; esac
         ' _ "$TD_PORT" 2>/dev/null)
+    if [ -z "$found" ] && [ -n "${TD_SCAN:-}" ]; then
+        # A wrong-but-valid TD_SCAN must not hide a perfectly good farm.
+        log "warning: TD_SCAN='$TD_SCAN' found no workers; trying auto-scan"
+        found=$(TD_SCAN= scan_lan)
+    fi
     [ -n "$found" ] && printf '%s\n' "$found"
 }
 
@@ -354,8 +365,10 @@ handle_worker() {
     IFS= read -r -t 10 line || exit 1
     case $line in
         "TD1 PING "*)
+            local role=worker
+            [ "${TD_ROLE:-worker}" = master ] && role=master+worker
             printf 'TD1 PONG %s %s %s %s %s %s\n' \
-                "$(td_hostname)" "$(slots_for)" "$TD_PORT" "$VERSION" "$(td_user)" worker
+                "$(td_hostname)" "$(slots_for)" "$TD_PORT" "$VERSION" "$(td_user)" "$role"
             exit 0
             ;;
         "TD1 ENROLL "*)
@@ -1029,8 +1042,20 @@ daemon_worker() {
 
 daemon_master() {
     mkdir -p "$TD_WORKDIR/jobs" "$TD_CONFIG_DIR" 2>/dev/null
+    : >"$TD_WORKDIR/jobs/handler.err" 2>/dev/null || true
+    : >"$TD_WORKDIR/jobs/master-listener.log" 2>/dev/null || true
     load_secret
     start_distccd 127.0.0.1 || true
+    # The master is also a compute node: expose the same TD1 worker
+    # listener, so farm.py/sharding clients can send it a slice too.
+    if command -v socat >/dev/null 2>&1; then
+        socat "TCP4-LISTEN:$TD_PORT,fork,reuseaddr,max-children=32" \
+            "SYSTEM:bash $SELF --handle-worker" \
+            >>"$TD_WORKDIR/jobs/master-listener.log" 2>&1 &
+        log "master accepts TD1 jobs on tcp/$TD_PORT (slots=$(slots_for))"
+    else
+        log "warning: socat not found; the master will not accept TD1 jobs"
+    fi
     scanner_loop &
     hold
 }

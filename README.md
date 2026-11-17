@@ -25,6 +25,13 @@ juegos. Un `master.sh` manda comandos a N `slave.sh` y devuelve los logs.
 `recomp-farm.sh` reemplaza a `master.sh` + `slave.sh` con un solo comando y un
 contenedor persistente por máquina.
 
+El **master también es nodo de cómputo**: además del escáner, escucha TD1 en
+su propio `tcp/47824` (reporta `master+worker`). `build` ya compila en el
+master con distcc, y `run --local` lo incluye en el fan-out. Los clientes TD1
+externos (por ejemplo `tools/farm.py`) pueden mandarle un shard a
+`127.0.0.1:47824`. Su límite de CPU es el `TD_CPU` con el que lo levantaste
+(`bash recomp-farm.sh 100` = todos los núcleos).
+
 ```bash
 # en cada máquina de la LAN (worker)
 bash recomp-farm.sh 60
@@ -516,7 +523,10 @@ ss -ltnp | grep 47824       # en el slave: el listener
 - El secreto se genera solo en el master y se entrega al slave en el primer
   contacto (trust-on-first-use, como un `ssh` la primera vez). Si no querés eso,
   poné `TD_ENROLL=0` en el master y copiá el archivo a mano.
-- Hay ventana de reloj (±5 min) y caché de nonces contra replay.
+- El HMAC incluye `ts` y `nonce`, pero v3 **no** valida ventana de reloj ni
+  cachea nonces: un job capturado podría reenviarse. En una LAN de confianza
+  es aceptable; si no lo es, usá WireGuard o agregá replay protection antes
+  de exponer el puerto.
 - **No hay cifrado del tráfico.** Es una LAN de confianza. Si no lo es, corré
   todo dentro de WireGuard.
 - Los slaves no ven el filesystem del host y no tienen salida a internet.
@@ -532,9 +542,9 @@ ss -ltnp | grep 47824       # en el slave: el listener
 | El build queda "colgado" al final de un `RUN` | Es buildah commiteando una capa grande en rootless (`fuse-overlayfs`/`vfs`). La imagen usa `archlinux:base-devel` y divide el build en capas más chicas para minimizarlo. Si quedó basura de intentos viejos: `podman system df` y, si hace falta, `podman system prune -f`. |
 | `installing openssl breaks dependency 'libcrypto.so=3-64'` | Upgrade parcial de Arch (se instaló un paquete sin `-Syu`). El `Containerfile` actual hace `pacman -Syu`; no saques el flag ni instales paquetes sueltos sin actualizar el resto. |
 | `could not install the LAN-only firewall` | El contenedor necesita `--cap-add=NET_ADMIN` (ya está en el script). Si tu podman no lo permite, `TD_LAN_ONLY=0`. |
-| `no slaves found` | El master no ve el puerto 47824. Revisá el firewall del slave y probá `TD_SLAVES=<ip> ./master.sh status` o `TD_SCAN="192.168.5.0/24" ./master.sh discover`. |
+| `no slaves found` | El master no ve el puerto 47824. Revisá el firewall del worker y probá `TD_SLAVES=<ip> ./recomp-farm.sh status` o `TD_SCAN="192.168.5.0/24" ./recomp-farm.sh scan`. |
+| El master ve workers pero `slaves.cache` queda vacío | `TD_SCAN` con una subred o máscara equivocada. Ahora un `TD_SCAN` inválido o sin resultados hace fallback a auto-scan, pero conviene pasar la subred correcta (`TD_SCAN="192.168.1.0/24"`). |
 | `master rejected us: TD1 ERR bad auth` | Secretos distintos. Borrá `/workspace/.config/secret` en el slave y reiniciá (se re-enrola). |
-| `TD1 ERR clock skew` | Relojes desincronizados más de 5 min. `timedatectl set-ntp true`. |
 | El job dice `working directory does not exist` | Usaste `--cwd` con una ruta que no existe en el slave. Usá `--sync`. |
 | `exit=124` | Timeout. Subí `--timeout`. |
 | El escaneo no encuentra nada | LAN en un rango raro: pasá `TD_SCAN="10.0.0.0/24"` o `TD_SLAVES="ip ..."`. |
