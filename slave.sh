@@ -85,7 +85,8 @@ apply_firewall() {
     [ "${TD_LAN_ONLY:-1}" = 1 ] || return 0
     in_container || return 0
     command -v nft >/dev/null 2>&1 || { log "error: nft not found, cannot enforce LAN-only"; return 1; }
-    nft -f - 2>/dev/null <<EOF || { log "error: cannot apply the LAN-only firewall"; return 1; }
+    local err
+    err=$(nft -f - 2>&1 <<EOF
 table inet tdfw {
   chain input {
     type filter hook input priority 0; policy drop;
@@ -103,6 +104,12 @@ table inet tdfw {
   }
 }
 EOF
+) || {
+        log "error: cannot apply the LAN-only firewall"
+        [ -n "$err" ] && printf '%s\n' "$err" >&2
+        log "hint: the container needs --cap-add=NET_ADMIN (the script passes it); if your podman forbids it, use TD_LAN_ONLY=0"
+        return 1
+    }
     log "LAN-only egress enforced: no internet from this container"
 }
 
@@ -144,8 +151,10 @@ ensure_container() {
         --hostname "$hn" \
         "${ports[@]}" \
         --userns=keep-id \
+        --cap-add=NET_ADMIN \
         --security-opt label=disable \
         --security-opt no-new-privileges \
+        --cap-add=NET_ADMIN \
         "${cpus[@]}" \
         -v "$TD_VOLUME:/workspace:Z" \
         -v "$SELF:/opt/podman-distcc/slave.sh:ro,Z" \
