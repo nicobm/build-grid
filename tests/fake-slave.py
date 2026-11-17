@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Fake TD1 v3 worker: test recomp-farm without podman or extra machines.
 
-It implements the wire protocol of `handle_worker` (PING, ENROLL, JOB),
-verifies the HMAC, honors `--sync` tars and `{dir}`, and streams the job
-output back.  The master side can be tested directly with `--internal`:
+It implements the wire protocol of `handle_worker` (PING, ENROLL, HAVE, JOB),
+verifies the HMAC, honors `--sync` tars, cached kits and `{dir}`, and returns
+the job output.  The master side can be tested directly with `--internal`:
 
   mkdir -p /tmp/td/{cfg,work}
   openssl rand -hex 32 > /tmp/td/cfg/secret
@@ -76,6 +76,16 @@ def handle(conn, addr, port, cfg):
             conn.sendall(b"TD1 OK\n")
             return
 
+        if text.startswith("TD1 HAVE "):
+            h = text[len("TD1 HAVE "):].split(" ")[0].lower()
+            if (len(h) == 64 and all(c in "0123456789abcdef" for c in h)
+                    and os.path.isdir(os.path.join(cfg.workdir, "jobs", h))
+                    and os.path.exists(os.path.join(cfg.workdir, "jobs", "." + h + ".sha"))):
+                conn.sendall(("TD1 HAVE %s\n" % h).encode())
+            else:
+                conn.sendall(("TD1 NEED %s\n" % h).encode())
+            return
+
         if not text.startswith("TD1 JOB "):
             conn.sendall(b"TD1 ERR bad request\n")
             return
@@ -122,8 +132,8 @@ def handle(conn, addr, port, cfg):
                 conn.sendall(b"TD1 ERR bad tar\n")
                 return
             jobdir = os.path.join(cfg.workdir, "jobs", synchash)
-            os.makedirs(jobdir, exist_ok=True)
             stamp = os.path.join(cfg.workdir, "jobs", "." + synchash + ".sha")
+            os.makedirs(jobdir, exist_ok=True)
             if not os.path.exists(stamp):
                 with tarfile.open(fileobj=io.BytesIO(tar), mode="r:*") as tf:
                     try:
@@ -132,6 +142,14 @@ def handle(conn, addr, port, cfg):
                         tf.extractall(jobdir)
                 with open(stamp, "w", encoding="utf-8") as fh:
                     fh.write(have + "\n")
+            rundir = jobdir
+        elif synchash:
+            # Cached-kit job: no tar, the kit must already be there.
+            jobdir = os.path.join(cfg.workdir, "jobs", synchash)
+            stamp = os.path.join(cfg.workdir, "jobs", "." + synchash + ".sha")
+            if not os.path.isdir(jobdir) or not os.path.exists(stamp):
+                conn.sendall(b"TD1 ERR missing kit\n")
+                return
             rundir = jobdir
         else:
             jobdir = os.path.join(cfg.workdir, "jobs", job_id)

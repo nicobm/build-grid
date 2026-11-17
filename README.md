@@ -36,6 +36,9 @@ bash recomp-farm.sh 60
 bash recomp-farm.sh status
 bash recomp-farm.sh build -- make -j{total_slots}
 bash recomp-farm.sh run -- 'uname -a'
+bash recomp-farm.sh sync ./kit                 # sube un kit, imprime el sha
+bash recomp-farm.sh run --kit <sha> -- 'sh build.sh'
+bash recomp-farm.sh serve                      # HTTP loopback para agentes
 bash recomp-farm.sh down
 ```
 
@@ -112,12 +115,17 @@ TD1 ENROLL <secreto>\n
     -> TD1 OK\n
        TD1 ERR bad secret | not enrolled\n
 
+TD1 HAVE <sha256>\n
+    -> TD1 HAVE <sha256>\n        (el worker ya tiene ese kit)
+       TD1 NEED <sha256>\n        (no lo tiene; mandá el tar)
+       TD1 ERR bad request\n     (worker viejo: no soporta HAVE; mandá el tar)
+
 TD1 JOB <nonce> <ts> <auth> <id> <tmo> <b64cwd> <cmdlen> <syncsize> <synchash>\n
     <cmd: cmdlen bytes><tar: syncsize bytes>
     -> TD1 NEEDSECRET\n          (sólo si el worker no tiene secreto guardado)
        TD1 SECRET <secreto>\n
-    -> TD1 OK <nonce> <ts> <auth>\n
-       <stdout+stderr del job>
+    -> TD1 OK <nonce> <ts> <auth>\n   (ACEPTADO: el job todavía está corriendo)
+       <stdout+stderr en vivo>
        TD1 DONE <nonce> <rc>\n
 ```
 
@@ -146,14 +154,25 @@ Reglas que hay que respetar si escribís un cliente:
   vacío, pero es el último campo, así que no corre a los anteriores.
 - Con `syncsize > 0` el worker ignora `b64cwd`, extrae el tar en
   `jobs/<synchash>` y usa ese directorio. El master manda el tar
-  **comprimido con gzip**; GNU tar lo detecta solo al extraer, así que un
-  cliente que mande tar plano sigue funcionando.
+  **comprimido con gzip y determinístico** (mismo contenido/mtimes = mismo
+  sha); GNU tar lo detecta solo al extraer, así que un cliente que mande tar
+  plano sigue funcionando.
+- **Kit cacheado**: con `syncsize=0` y `synchash=<sha>` no se transmite tar;
+  el worker usa `jobs/<sha>` y falla con `TD1 ERR missing kit` si no existe.
+  El cliente primero pregunta con `TD1 HAVE`; si el worker no soporta HAVE o
+  responde `TD1 NEED`, manda el tar como siempre (compatible con v3 viejo).
+  Para que HAVE pegue entre corridas, el tar tiene que ser determinístico
+  (`tar --sort=name --owner=0 --group=0 --numeric-owner ... | gzip -n`), que
+  es lo que hace el CLI.
+- `TD1 OK` ya no significa "terminó": se manda apenas el worker acepta el job
+  y después el stdout/stderr se streamea en vivo hasta `TD1 DONE <rc>`.
 - `{dir}` lo reemplaza el **worker** con su rundir real. En `run` remoto el
   master manda `{dir}` sin tocar; en `build` el comando corre localmente y
   `{dir}` es el cwd del master.
-- `TD1 PING` no está autenticado: cualquiera en la LAN puede enumerar host,
-  usuario, slots y versión. Cualquiera con el **secreto** puede mandar jobs;
-  el HMAC autentica el secreto, no la identidad del master.
+- `TD1 PING` y `TD1 HAVE` no están autenticados: cualquiera en la LAN puede
+  enumerar host, usuario, slots, versión y hashes de kits. Cualquiera con el
+  **secreto** puede mandar jobs; el HMAC autentica el secreto, no la identidad
+  del master.
 
 ---
 
@@ -284,13 +303,79 @@ TD_MOUNT=$PWD ./master.sh run --sync . -- 'ls -la; ./otomedius-recomp .'
 ```
 --sync DIR      espeja DIR a cada worker antes de correr; {dir} apunta a la copia
                 (avisa si el tar supera TD_SYNC_WARN_MB, default 64 MiB)
---cwd DIR       directorio de trabajo en el slave (default: {dir} o /workspace)
---hosts LISTA   sólo esos slaves (nombre o id, separados por coma)
+--kit SHA       usar un kit ya subido con `sync` (no re-transmite nada)
+--cwd DIR       directorio de trabajo en el worker (default: {dir} o /workspace)
+--hosts LISTA   sólo esos workers (nombre o id, separados por coma)
 --local         correr también en esta máquina
---timeout SEG   timeout por slave (default 900)
---wait SEG      cuánto esperar a que aparezcan slaves (default 15)
+--timeout SEG   timeout por worker (default 900)
 --quiet         sólo mostrar los logs de los que fallaron
 ```
+
+`sync`, `--sync-tar` y `--sync-name` son opciones avanzadas: `sync DIR` sube
+un kit y devuelve su sha256; el servidor HTTP usa `--sync-tar`/`--sync-name`
+para no re-tarrizar lo que ya viene empaquetado.
+
+### Kits cacheados (sync una vez, correr muchas)
+
+```bash
+HASH=$(./recomp-farm.sh sync ./kit)
+./recomp-farm.sh run --kit "$HASH" -- 'sh build.sh'
+
+# o en un solo paso; el master pregunta TD1 HAVE y no retransmite si el
+# worker ya tiene el kit:
+./recomp-farm.sh run --sync ./kit -- 'sh build.sh'
+```
+
+`sync` deja el kit en `jobs/<sha256>` en cada worker y en el master. El hash
+es determinístico: mismo contenido y mtimes = mismo sha, así que el segundo
+`--sync` reusa el kit en vez de mandar el tar otra vez.
+
+### Servidor HTTP (`serve`) para agentes sin podman
+
+Si el agente corre sandboxeado (por ejemplo el Flatpak de OpenCode) y no
+puede ejecutar `podman` en el host, levantá el servidor en el master:
+
+```bash
+./recomp-farm.sh up                     # la granja tiene que estar arriba
+./recomp-farm.sh serve --listen 127.0.0.1:47825
+```
+
+El token es el secreto de la granja (el del volumen) salvo que pases
+`--token`, `--token-file` o `TD_SERVE_TOKEN`. Bindea a loopback por defecto;
+`--listen 0.0.0.0:47825` lo expone en la LAN (**sin cifrado**, mismo modelo de
+confianza que TD1).
+
+Endpoints (todos requieren `Authorization: Bearer <token>`, salvo `/health`):
+
+| Método | Ruta | Qué hace |
+|---|---|---|
+| GET | `/health` | `{ok:true}` sin auth |
+| GET | `/status`, `/scan`, `/env` | lo mismo que el CLI |
+| GET | `/logs?lines=N` | `logs N` |
+| POST | `/run`, `/build` | JSON o tar crudo; devuelve el log y `X-Exit-Code` |
+| POST | `/sync` | sube un kit; devuelve `X-Kit-Sha` |
+
+JSON para `/run`/`/build`:
+
+```json
+{"cmd": "sh build.sh", "timeout": 900, "hosts": "fedora",
+ "local": false, "quiet": false, "cwd": "/workspace/jobs/<sha>",
+ "kit": "<sha256>", "name": "kit", "sync_tar_b64": "<tar.gz en base64>"}
+```
+
+Para kits grandes conviene mandar el tar crudo:
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/gzip' \
+     --data-binary @kit.tar.gz \
+     'http://127.0.0.1:47825/sync?name=kit&timeout=900'
+
+curl -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+     -d '{"cmd":"sh build.sh","timeout":900,"kit":"<sha>"}' \
+     http://127.0.0.1:47825/run
+```
+
+No hay endpoints para `up`/`down`/`secret`/`join`.
 
 ### Códigos de salida
 
@@ -497,7 +582,8 @@ repo `otomedius-recomp`) implementa la misma v3.
 recomp-farm.sh         script único: master/worker autodetectado + CLI
 Containerfile          imagen Arch Linux con zig 0.17.1 (podman rootless)
 config.example.env     plantilla de configuración (opcional)
-tests/                 suite end-to-end (pendiente de reescribir)
+tools/farmd.py         servidor HTTP opcional para agentes sin podman
+tests/fake-slave.py    worker TD1 v3 falso para probar sin podman
 ```
 
 **No hay nada que configurar.** El archivo `/workspace/.config/config.env` es

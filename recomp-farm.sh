@@ -91,6 +91,12 @@ warn_sync_size() { # $1=bytes $2=name
         log "warning: sync '$2' is ${mb} MiB; use a smaller kit or --no-sync if it is not needed"
     fi
 }
+tar_kit() { # $1=dir $2=outfile ; deterministic gzip tar for stable kit hashes
+    if ! ( cd "$1" && tar --sort=name --owner=0 --group=0 --numeric-owner \
+            -cf - . 2>/dev/null | gzip -n >"$2" ) 2>/dev/null; then
+        ( cd "$1" && tar -cf - . | gzip -n >"$2" )
+    fi
+}
 td_hostname() { printf '%s' "${TD_NAME:-${HOSTNAME:-$(cat /etc/hostname 2>/dev/null || echo localhost)}}"; }
 td_user() { printf '%s' "${TD_USER:-unknown}"; }
 
@@ -364,6 +370,24 @@ handle_worker() {
             printf 'TD1 OK\n'
             exit 0
             ;;
+        "TD1 HAVE "*)
+            # Content-addressed kit probe: HAVE <sha256> -> HAVE/NEED <sha256>.
+            # Unauthenticated on purpose: the hash is opaque and PING is open too.
+            local h=${line#TD1 HAVE }
+            h=${h%% *}
+            case $h in
+                ''|*[!0-9a-fA-F]*) printf 'TD1 ERR bad hash\n'; exit 1 ;;
+            esac
+            [ ${#h} -eq 64 ] || { printf 'TD1 ERR bad hash\n'; exit 1; }
+            h=${h,,}
+            if [ -d "$TD_WORKDIR/jobs/$h" ] &&
+               [ -s "$TD_WORKDIR/jobs/.$h.sha" ]; then
+                printf 'TD1 HAVE %s\n' "$h"
+            else
+                printf 'TD1 NEED %s\n' "$h"
+            fi
+            exit 0
+            ;;
         "TD1 JOB "*) ;;
         *) printf 'TD1 ERR bad request\n'; exit 1 ;;
     esac
@@ -411,15 +435,22 @@ handle_worker() {
     local jobdir rundir out rc
     if [ -n "${synchash:-}" ]; then
         jobdir="$TD_WORKDIR/jobs/$synchash"
-        mkdir -p "$jobdir"
         if [ "$syncsize" -gt 0 ]; then
+            mkdir -p "$jobdir"
             local have
             have=$(sha256_of "$tarfile")
+            if [ "$have" != "$synchash" ]; then
+                printf 'TD1 ERR bad tar\n'; exit 1
+            fi
             if [ "$have" != "$(cat "$TD_WORKDIR/jobs/.$synchash.sha" 2>/dev/null)" ]; then
                 tar -xf "$tarfile" -C "$jobdir" 2>/dev/null ||
                     { printf 'TD1 ERR bad tar\n'; exit 1; }
                 printf '%s\n' "$have" >"$TD_WORKDIR/jobs/.$synchash.sha"
             fi
+        elif [ ! -d "$jobdir" ] || [ ! -s "$TD_WORKDIR/jobs/.$synchash.sha" ]; then
+            # Cached-kit job (syncsize=0): never create an empty kit by accident.
+            printf 'TD1 ERR missing kit\n'
+            exit 1
         fi
         rundir=$jobdir
     else
@@ -434,22 +465,26 @@ handle_worker() {
     [ -n "$cmd" ] || { printf 'TD1 ERR empty command\n'; exit 1; }
     cmd=${cmd//\{dir\}/$rundir}
 
-    out="$jobdir/.out"
-    (
-        cd "$rundir" 2>/dev/null || cd "$jobdir"
-        exec timeout -k 5 "$tmo" bash -lc "$cmd"
-    ) >"$out" 2>&1
-    rc=$?
-
-    if [ -s "$out" ] && [ "$(tail -c 1 "$out" | od -An -tx1 | tr -d ' \n')" != "0a" ]; then
-        printf '\n' >>"$out"
-    fi
-
+    # OK means "accepted", not "finished": clients can print output as it
+    # arrives.  Old v3 clients already read OK first and then loop until DONE,
+    # so this is backwards compatible.
     printf 'TD1 OK %s %s %s\n' "$nonce" "$(date +%s)" "$(hmac "$secret" "v1
 ok
 $nonce
 $id")"
-    cat "$out" 2>/dev/null
+
+    out="$jobdir/.out"
+    (
+        cd "$rundir" 2>/dev/null || cd "$jobdir"
+        exec timeout -k 5 "$tmo" bash -lc "$cmd"
+    ) 2>&1 | tee "$out"
+    rc=${PIPESTATUS[0]}
+
+    if [ -s "$out" ] && [ "$(tail -c 1 "$out" | od -An -tx1 | tr -d ' \n')" != "0a" ]; then
+        printf '\n'
+        printf '\n' >>"$out"
+    fi
+
     printf 'TD1 DONE %s %s\n' "$nonce" "$rc"
 
     rm -f "$cmdfile" "$tarfile" 2>/dev/null
@@ -458,9 +493,20 @@ $id")"
 }
 
 # ---------------------------------------------------------------------------
+# does the worker already have this kit? (new v3 worker only)
+worker_has_kit() { # $1=host $2=port $3=sha256
+    timeout 6 bash -c '
+        exec 3<>/dev/tcp/$0/$1 2>/dev/null || exit 1
+        printf "TD1 HAVE %s\n" "$2" >&3
+        IFS= read -r -t 4 line <&3 || { exec 3<&-; exit 1; }
+        exec 3<&- 2>/dev/null
+        case $line in "TD1 HAVE "*) exit 0 ;; *) exit 1 ;; esac
+    ' "$1" "$2" "$3"
+}
+
 # one job to a worker (used by the master's run fan-out)
-run_remote() { # $1=host $2=port $3=cmd $4=cwd $5=tarfile $6=timeout ; prints stream, returns rc
-    local host=$1 port=$2 cmd=$3 cwd=$4 tarfile=$5 tmo=$6
+run_remote() { # $1=host $2=port $3=cmd $4=cwd $5=tarfile $6=timeout [$7=kit_hash $8=skip_tar] ; prints stream, returns rc
+    local host=$1 port=$2 cmd=$3 cwd=$4 tarfile=$5 tmo=$6 kit_hash=${7:-} skip_tar=${8:-0}
     local nonce ts auth id cmdlen syncsize synchash b64cwd hdr line rc=0 done=0
 
     timeout 3 bash -c 'exec 3<>/dev/tcp/$0/$1' "$host" "$port" 2>/dev/null || return 1
@@ -470,7 +516,12 @@ run_remote() { # $1=host $2=port $3=cmd $4=cwd $5=tarfile $6=timeout ; prints st
     id="$$-$(date +%s%N)-$(openssl rand -hex 4)"
     cmdlen=$(printf '%s' "$cmd" | wc -c | tr -d ' ')
     syncsize=0; synchash=
-    if [ -n "$tarfile" ] && [ -s "$tarfile" ]; then
+    if [ -n "$kit_hash" ]; then
+        synchash=$kit_hash
+        if [ "$skip_tar" != 1 ] && [ -n "$tarfile" ] && [ -s "$tarfile" ]; then
+            syncsize=$(stat -c %s "$tarfile" 2>/dev/null || echo 0)
+        fi
+    elif [ -n "$tarfile" ] && [ -s "$tarfile" ]; then
         syncsize=$(stat -c %s "$tarfile" 2>/dev/null || echo 0)
         synchash=$(sha256_of "$tarfile")
     fi
@@ -584,7 +635,7 @@ internal_join() {
 }
 
 internal_run() {
-    local local_run=0 cwd='' timeout_s=$TD_TIMEOUT hosts_filter='' quiet=0 sync_name=''
+    local local_run=0 cwd='' timeout_s=$TD_TIMEOUT hosts_filter='' quiet=0 sync_name='' kit_hash=''
     while [ $# -gt 0 ]; do
         case $1 in
             --local) local_run=1; shift;;
@@ -593,12 +644,22 @@ internal_run() {
             --hosts) hosts_filter=${2:-}; shift 2;;
             --quiet) quiet=1; shift;;
             --sync-name) sync_name=${2:-}; shift 2;;
+            --kit) kit_hash=${2:-}; shift 2;;
             --) shift; break;;
             *) break;;
         esac
     done
     local cmd="$*"
     [ -n "$cmd" ] || { log "error: no command"; return 2; }
+    if [ -n "$sync_name" ] && [ -n "$kit_hash" ]; then
+        log "error: use --sync or --kit, not both"
+        return 2
+    fi
+    if [ -n "$kit_hash" ]; then
+        case $kit_hash in ''|*[!0-9a-fA-F]*) log "error: --kit expects a sha256"; return 2 ;; esac
+        if [ ${#kit_hash} -ne 64 ]; then log "error: --kit expects a sha256"; return 2; fi
+        kit_hash=${kit_hash,,}
+    fi
 
     load_secret
     local tarf='' jobdir='' syncsize=0 synchash=''
@@ -609,18 +670,26 @@ internal_run() {
             syncsize=$(stat -c %s "$tarf" 2>/dev/null || echo 0)
             synchash=$(sha256_of "$tarf")
             warn_sync_size "$syncsize" "$sync_name"
-            jobdir="$TD_WORKDIR/jobs/$sync_name"
+            jobdir="$TD_WORKDIR/jobs/$synchash"
             mkdir -p "$jobdir"
             local have want
             have=$synchash
-            want=$(cat "$TD_CONFIG_DIR/sync.$sync_name.sha" 2>/dev/null)
-            if [ "$have" != "$want" ]; then
+            want=$(cat "$TD_WORKDIR/jobs/.$synchash.sha" 2>/dev/null)
+            if [ "$have" != "$want" ] || [ ! -d "$jobdir" ]; then
                 tar -xf "$tarf" -C "$jobdir" 2>/dev/null || { log "error: bad tar"; rm -f "$tarf"; return 1; }
-                printf '%s\n' "$have" >"$TD_CONFIG_DIR/sync.$sync_name.sha"
+                printf '%s\n' "$have" >"$TD_WORKDIR/jobs/.$synchash.sha"
             fi
         fi
     fi
+    [ -n "$kit_hash" ] || kit_hash=$synchash
+    if [ -n "$kit_hash" ] && [ -z "$tarf" ] && [ -d "$TD_WORKDIR/jobs/$kit_hash" ]; then
+        [ -n "$cwd" ] || cwd="$TD_WORKDIR/jobs/$kit_hash"
+    fi
     [ -n "$cwd" ] || cwd=${jobdir:-$TD_WORKDIR}
+    if [ "$local_run" = 1 ] && [ -n "$kit_hash" ] && [ -z "$tarf" ] &&
+       [ ! -d "$TD_WORKDIR/jobs/$kit_hash" ]; then
+        log "warning: kit $kit_hash is not present on the master; --local runs in $cwd"
+    fi
 
     local list
     list=$(ensure_slaves)
@@ -664,8 +733,20 @@ internal_run() {
         local rcmd
         rcmd=$(render "$cmd" "${names[$i]}" "${slots[$i]}" "$total" "" "${users[$i]}")
         (
-            local rc=0 out
-            out=$(run_remote "${hosts[$i]}" "${ports[$i]}" "$rcmd" "$cwd" "$tarf" "$timeout_s" 2>&1) || rc=$?
+            local rc=0 out skip=0
+            if [ -n "$kit_hash" ]; then
+                if worker_has_kit "${hosts[$i]}" "${ports[$i]}" "$kit_hash"; then
+                    skip=1
+                    [ "$quiet" = 1 ] || log "worker ${hosts[$i]}:${ports[$i]} already has kit $kit_hash"
+                elif [ -z "$tarf" ]; then
+                    printf 'worker %s:%s does not have kit %s; run sync first\n' \
+                        "${hosts[$i]}" "${ports[$i]}" "$kit_hash" >"$tmp/$i"
+                    printf '%s\n' 1 >"$tmp/$i.rc"
+                    exit 0
+                fi
+            fi
+            out=$(run_remote "${hosts[$i]}" "${ports[$i]}" "$rcmd" "$cwd" "$tarf" \
+                "$timeout_s" "$kit_hash" "$skip" 2>&1) || rc=$?
             printf '%s\n' "$out" >"$tmp/$i"
             printf '%s\n' "$rc" >"$tmp/$i.rc"
         ) &
@@ -706,6 +787,113 @@ internal_run() {
     return "$worst"
 }
 
+internal_sync() {
+    local timeout_s=$TD_TIMEOUT hosts_filter='' quiet=0 sync_name=''
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --timeout) timeout_s=${2:-900}; shift 2;;
+            --hosts) hosts_filter=${2:-}; shift 2;;
+            --quiet) quiet=1; shift;;
+            --sync-name) sync_name=${2:-}; shift 2;;
+            --) shift; break;;
+            *) break;;
+        esac
+    done
+    [ -n "$sync_name" ] || { log "error: sync needs a name"; return 2; }
+
+    load_secret
+    local tarf
+    tarf=$(mktemp /tmp/td-sync.XXXXXX.tar)
+    cat >"$tarf" 2>/dev/null || true
+    if [ ! -s "$tarf" ]; then
+        log "error: empty sync"
+        rm -f "$tarf"
+        return 1
+    fi
+    local syncsize synchash
+    syncsize=$(stat -c %s "$tarf" 2>/dev/null || echo 0)
+    synchash=$(sha256_of "$tarf")
+    warn_sync_size "$syncsize" "$sync_name"
+
+    # Local copy keyed by hash, so `run --kit <sha> --local` works too.
+    local jobdir="$TD_WORKDIR/jobs/$synchash"
+    mkdir -p "$jobdir"
+    local want
+    want=$(cat "$TD_WORKDIR/jobs/.$synchash.sha" 2>/dev/null)
+    if [ "$synchash" != "$want" ] || [ ! -d "$jobdir" ]; then
+        tar -xf "$tarf" -C "$jobdir" 2>/dev/null || {
+            log "error: bad tar"
+            rm -f "$tarf"
+            return 1
+        }
+        printf '%s\n' "$synchash" >"$TD_WORKDIR/jobs/.$synchash.sha"
+    fi
+
+    local list
+    list=$(ensure_slaves)
+    local -a fhosts=()
+    [ -n "$hosts_filter" ] && IFS=',' read -r -a fhosts <<<"$hosts_filter"
+
+    local -a hosts=() ports=() names=()
+    local h port info hh ss pp vv uu rr
+    while IFS= read -r h; do
+        [ -z "$h" ] && continue
+        port=$TD_PORT
+        case $h in *:*) port=${h##*:}; h=${h%:*};; esac
+        if [ ${#fhosts[@]} -gt 0 ]; then
+            local ok=0 f
+            for f in "${fhosts[@]}"; do
+                [ "$f" = "$h" ] || [ "$f" = "$h:$port" ] && ok=1
+            done
+            [ "$ok" = 1 ] || continue
+        fi
+        info=$(ping_remote "$h" "$port" 2>/dev/null) || { log "worker $h:$port is unreachable"; continue; }
+        read -r hh ss pp vv uu rr <<<"$info"
+        hosts+=("$h"); ports+=("$port"); names+=("$hh")
+    done <<<"$list"
+
+    if [ ${#hosts[@]} -eq 0 ]; then
+        log "no workers selected"
+        rm -f "$tarf"
+        printf '%s\n' "$synchash"
+        return 2
+    fi
+    if [ -z "$SECRET" ]; then
+        log "error: not enrolled; start the master first or run 'join <secret>'"
+        rm -f "$tarf"
+        return 2
+    fi
+
+    local tmp; tmp=$(mktemp -d /tmp/td-syncrun.XXXXXX)
+    local i
+    for i in "${!hosts[@]}"; do
+        (
+            local rc=0 out
+            out=$(run_remote "${hosts[$i]}" "${ports[$i]}" ":" "$jobdir" "$tarf" \
+                "$timeout_s" "$synchash" 0 2>&1) || rc=$?
+            printf '%s\n' "$out" >"$tmp/$i"
+            printf '%s\n' "$rc" >"$tmp/$i.rc"
+        ) &
+    done
+    wait
+
+    local worst=0 rc
+    for i in "${!hosts[@]}"; do
+        rc=$(cat "$tmp/$i.rc" 2>/dev/null || echo 1)
+        if [ "$quiet" = 1 ] && [ "$rc" -eq 0 ]; then continue; fi
+        if [ "$rc" -ne 0 ]; then
+            printf '===== %s exit=%s =====\n' "${names[$i]}" "$rc" >&2
+            cat "$tmp/$i" >&2
+            printf '\n' >&2
+            worst=1
+        fi
+    done
+    rm -rf "$tmp"
+    rm -f "$tarf"
+    printf '%s\n' "$synchash"
+    return "$worst"
+}
+
 internal_build() {
     local cwd='' timeout_s=$TD_TIMEOUT hosts_filter='' quiet=0 sync_name=''
     while [ $# -gt 0 ]; do
@@ -727,15 +915,15 @@ internal_build() {
         tarf=$(mktemp /tmp/td-sync.XXXXXX.tar)
         cat >"$tarf" 2>/dev/null || true
         if [ -s "$tarf" ]; then
-            jobdir="$TD_WORKDIR/jobs/$sync_name"
-            mkdir -p "$jobdir"
             local have want
             have=$(sha256_of "$tarf")
+            jobdir="$TD_WORKDIR/jobs/$have"
+            mkdir -p "$jobdir"
             warn_sync_size "$(stat -c %s "$tarf" 2>/dev/null || echo 0)" "$sync_name"
-            want=$(cat "$TD_CONFIG_DIR/sync.$sync_name.sha" 2>/dev/null)
-            if [ "$have" != "$want" ]; then
+            want=$(cat "$TD_WORKDIR/jobs/.$have.sha" 2>/dev/null)
+            if [ "$have" != "$want" ] || [ ! -d "$jobdir" ]; then
                 tar -xf "$tarf" -C "$jobdir" 2>/dev/null || { log "error: bad tar"; rm -f "$tarf"; return 1; }
-                printf '%s\n' "$have" >"$TD_CONFIG_DIR/sync.$sync_name.sha"
+                printf '%s\n' "$have" >"$TD_WORKDIR/jobs/.$have.sha"
             fi
         fi
     fi
@@ -795,6 +983,7 @@ internal_dispatch() {
         env) internal_env "$@";;
         run) internal_run "$@";;
         build) internal_build "$@";;
+        sync) internal_sync "$@";;
         secret) internal_secret;;
         join) internal_join;;
         *) die "unknown internal command: $sub";;
@@ -1042,26 +1231,97 @@ cmd_ps() {
     podman ps -a --filter "name=$TD_CONTAINER_NAME"
 }
 
+cmd_serve() {
+    local listen=127.0.0.1:47825 token='' token_file='' max_timeout=7200
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --listen) listen=${2:-}; shift 2;;
+            --token) token=${2:-}; shift 2;;
+            --token-file) token_file=${2:-}; shift 2;;
+            --max-timeout) max_timeout=${2:-7200}; shift 2;;
+            -h|--help) usage; exit 0;;
+            *) die "unknown option for serve: $1";;
+        esac
+    done
+    command -v python3 >/dev/null 2>&1 || die "serve needs python3 on the host"
+    local fd="$SELF_DIR/tools/farmd.py"
+    [ -r "$fd" ] || die "serve: missing $fd"
+    require_running
+    local -a args=(--script "$SELF" --listen "$listen" --max-timeout "$max_timeout")
+    [ -n "$token" ] && args+=(--token "$token")
+    [ -n "$token_file" ] && args+=(--token-file "$token_file")
+    export TD_VOLUME
+    log "serving recomp-farm on $listen (Ctrl-C to stop)"
+    exec python3 "$fd" "${args[@]}"
+}
+
+cmd_sync() {
+    local sync_src='' sync_tar='' sync_name='' hosts='' timeout_s=$TD_TIMEOUT quiet=0 tarf='' owned=0
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --hosts) hosts=${2:-}; shift 2;;
+            --timeout) timeout_s=${2:-900}; shift 2;;
+            --quiet) quiet=1; shift;;
+            --sync-tar) sync_tar=${2:-}; shift 2;;
+            --sync-name) sync_name=${2:-}; shift 2;;
+            --) shift; break;;
+            -h|--help) usage; exit 0;;
+            *) sync_src=$1; shift;;
+        esac
+    done
+    [ -n "$sync_tar" ] || [ -n "$sync_src" ] ||
+        die "usage: $0 sync DIR | --sync-tar FILE [--sync-name NAME] [--hosts LIST] [--timeout SEC] [--quiet]"
+    require_running
+    if [ -n "$sync_tar" ]; then
+        [ -f "$sync_tar" ] || die "sync: no such tar: $sync_tar"
+        tarf=$sync_tar
+        [ -n "$sync_name" ] || sync_name=kit
+    else
+        [ -d "$sync_src" ] || die "sync: not a directory: $sync_src"
+        [ -n "$sync_name" ] || sync_name=$(basename "$(readlink -f "$sync_src")")
+        tarf=$(mktemp /tmp/td-sync.XXXXXX.tar)
+        owned=1
+        tar_kit "$sync_src" "$tarf" || { rm -f "$tarf"; die "could not tar $sync_src"; }
+    fi
+    local -a iargs=(--internal sync --sync-name "$sync_name" --timeout "$timeout_s")
+    [ -n "$hosts" ] && iargs+=(--hosts "$hosts")
+    [ "$quiet" = 1 ] && iargs+=(--quiet)
+    podman exec -i "$TD_CONTAINER_NAME" bash /opt/recomp-farm/recomp-farm.sh "${iargs[@]}" -- <"$tarf"
+    local rc=$?
+    [ "$owned" = 1 ] && rm -f "$tarf"
+    return "$rc"
+}
+
 _cmd_fanout() { # $1=run|build
     local sub=$1; shift
     require_running
-    local sync_src='' no_sync=0 cwd='' local_run=0 timeout_s=$TD_TIMEOUT hosts='' quiet=0
+    local sync_src='' sync_tar='' sync_name='' no_sync=0 cwd='' local_run=0 timeout_s=$TD_TIMEOUT hosts='' quiet=0 kit=''
     while [ $# -gt 0 ]; do
         case $1 in
             --sync) sync_src=${2:-}; shift 2;;
+            --sync-tar) sync_tar=${2:-}; shift 2;;
+            --sync-name) sync_name=${2:-}; shift 2;;
             --no-sync) no_sync=1; shift;;
             --cwd) cwd=${2:-}; shift 2;;
             --local) local_run=1; shift;;
             --timeout) timeout_s=${2:-900}; shift 2;;
             --hosts) hosts=${2:-}; shift 2;;
             --quiet) quiet=1; shift;;
+            --kit) kit=${2:-}; shift 2;;
             --) shift; break;;
             *) break;;
         esac
     done
     local cmd="$*"
     [ -n "$cmd" ] || die "no command. Usage: $0 $sub -- <command>"
-    if [ "$sub" = build ] && [ -z "$sync_src" ] && [ "$no_sync" = 0 ]; then
+    [ "$sub" = build ] && [ -n "$kit" ] &&
+        die "build does not take --kit (it compiles with distcc); use run --kit"
+    [ -n "$sync_src" ] && [ -n "$sync_tar" ] && die "use --sync DIR or --sync-tar FILE, not both"
+    [ "$no_sync" = 1 ] && [ -n "$sync_tar" ] && die "--no-sync and --sync-tar are mutually exclusive"
+    [ -n "$sync_name" ] && [ -z "$sync_src" ] && [ -z "$sync_tar" ] &&
+        die "--sync-name only makes sense with --sync or --sync-tar"
+    if [ "$sub" = build ] && [ -z "$sync_src" ] && [ -z "$sync_tar" ] &&
+       [ "$no_sync" = 0 ] && [ -z "$kit" ]; then
         sync_src=.
     fi
     local -a iargs=(--internal "$sub")
@@ -1069,18 +1329,26 @@ _cmd_fanout() { # $1=run|build
     [ -n "$cwd" ] && iargs+=(--cwd "$cwd")
     [ -n "$hosts" ] && iargs+=(--hosts "$hosts")
     [ "$quiet" = 1 ] && iargs+=(--quiet)
+    [ -n "$kit" ] && iargs+=(--kit "$kit")
     iargs+=(--timeout "$timeout_s")
 
+    if [ -n "$sync_tar" ]; then
+        [ -f "$sync_tar" ] || die "--sync-tar: no such file: $sync_tar"
+        [ -n "$sync_name" ] || sync_name=kit
+        iargs+=(--sync-name "$sync_name")
+        podman exec -i "$TD_CONTAINER_NAME" bash /opt/recomp-farm/recomp-farm.sh "${iargs[@]}" -- "$cmd" <"$sync_tar"
+        return $?
+    fi
     if [ -n "$sync_src" ]; then
         [ -d "$sync_src" ] || die "--sync: not a directory: $sync_src"
         local base
         base=$(basename "$(readlink -f "$sync_src")")
-        iargs+=(--sync-name "$base")
+        iargs+=(--sync-name "${sync_name:-$base}")
         local tarf
         tarf=$(mktemp /tmp/td-sync.XXXXXX.tar)
-        # Compressed: GNU tar auto-detects gzip on extraction, so a v3 worker
-        # (or tools/farm.py sending a plain tar) keeps working either way.
-        ( cd "$sync_src" && tar -czf "$tarf" . ) || { rm -f "$tarf"; die "could not tar $sync_src"; }
+        # Deterministic gzip tar: same content/mtimes -> same sha, so the
+        # worker HAVE/NEED cache actually hits on the next run.
+        tar_kit "$sync_src" "$tarf" || { rm -f "$tarf"; die "could not tar $sync_src"; }
         podman exec -i "$TD_CONTAINER_NAME" bash /opt/recomp-farm/recomp-farm.sh "${iargs[@]}" -- "$cmd" <"$tarf"
         local rc=$?
         rm -f "$tarf"
@@ -1110,9 +1378,12 @@ with --master or --worker.  With no arguments it starts the daemon.
   ./recomp-farm.sh env
   ./recomp-farm.sh build [--sync DIR|--no-sync] [--cwd DIR] [--hosts LIST]
                          [--timeout SEC] [--quiet] -- <command>
-  ./recomp-farm.sh run   [--sync DIR] [--cwd DIR] [--local] [--hosts LIST]
-                         [--timeout SEC] [--quiet] -- <command>
+  ./recomp-farm.sh run   [--sync DIR | --kit SHA] [--cwd DIR] [--local]
+                         [--hosts LIST] [--timeout SEC] [--quiet] -- <command>
+  ./recomp-farm.sh sync DIR [--hosts LIST] [--timeout SEC] [--quiet]
   ./recomp-farm.sh logs [LINES]
+  ./recomp-farm.sh serve [--listen HOST:PORT] [--token T | --token-file F]
+                         [--max-timeout SEC]
   ./recomp-farm.sh secret
   ./recomp-farm.sh join <secret>
   ./recomp-farm.sh ps
@@ -1131,6 +1402,8 @@ Examples:
   ./recomp-farm.sh up
   ./recomp-farm.sh status
   ./recomp-farm.sh build -- make -j{total_slots}
+  ./recomp-farm.sh sync ./kit            # sube el kit, imprime el sha256
+  ./recomp-farm.sh run --kit <sha> -- 'sh build.sh'
   ./recomp-farm.sh run -- 'uname -a; nproc'
   ./recomp-farm.sh run --local -- 'uname -a'
 EOF
@@ -1152,7 +1425,9 @@ case ${1:-} in
     env) shift; cmd_env "$@";;
     run) shift; cmd_run "$@";;
     build) shift; cmd_build "$@";;
+    sync) shift; cmd_sync "$@";;
     logs) shift; cmd_logs "$@";;
+    serve) shift; cmd_serve "$@";;
     secret) shift; cmd_secret "$@";;
     join) shift; cmd_join "$@";;
     ps) shift; cmd_ps "$@";;
