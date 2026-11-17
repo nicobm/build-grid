@@ -26,8 +26,8 @@ check() { if eval "$2"; then ok "$1"; else bad "$1"; fi; }
 export TD_NO_TOOLBOX=1
 export TD_SOCAT=$ROOT/tests/fake-socat.py
 export TD_CONFIG_DIR=$TMP/config
-export TD_PORT=47824
-export TD_DISCOVER_PORT=47823
+export TD_PORT=47924
+export TD_DISCOVER_PORT=47923
 export TD_STATE=$TMP/master-state
 export TD_HUB_DIR=$TMP/master-state/hub
 export TD_HUB_PIDFILE=$TMP/master-state/hub.pid
