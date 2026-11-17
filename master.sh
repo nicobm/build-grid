@@ -104,12 +104,13 @@ slots_for() {
     printf '%s' "$s"
 }
 
-render() { # $1=cmd $2=host $3=slots $4=total $5=dir(optional; slaves fill {dir})
+render() { # $1=cmd $2=host $3=slots $4=total $5=dir(optional) $6=user(optional)
     local cmd=$1
     cmd=${cmd//\{slots\}/$3}
     cmd=${cmd//\{total_slots\}/$4}
     cmd=${cmd//\{host\}/$2}
     [ -n "${5:-}" ] && cmd=${cmd//\{dir\}/$5}
+    [ -n "${6:-}" ] && cmd=${cmd//\{user\}/$6}
     printf '%s' "$cmd"
 }
 
@@ -400,17 +401,17 @@ cmd_status() {
         log "  or list them:       TD_SLAVES=\"192.168.1.60 192.168.1.61\" ./master.sh status"
         return 2
     fi
-    printf '%-20s %6s %6s %s\n' HOST SLOTS PORT VERSION
+    printf '%-20s %-12s %6s %6s %s\n' HOST USER SLOTS PORT VERSION
     while IFS= read -r h; do
         [ -z "$h" ] && continue
         port=$TD_PORT
         case $h in *:*) port=${h##*:}; h=${h%:*};; esac
         if ! info=$(ping_remote "$h" "$port" 2>/dev/null); then
-            printf '%-20s %6s %6s %s\n' "$h" - "$port" unreachable
+            printf '%-20s %-12s %6s %6s %s\n' "$h" - - "$port" unreachable
             continue
         fi
-        read -r hh ss pp vv <<<"$info"
-        printf '%-20s %6s %6s %s\n' "$hh" "$ss" "$pp" "$vv"
+        read -r hh ss pp vv uu <<<"$info"
+        printf '%-20s %-12s %6s %6s %s\n' "$hh" "${uu:--}" "$ss" "$pp" "$vv"
         n=$((n + 1))
     done <<<"$list"
     [ "$n" -gt 0 ] || return 2
@@ -425,7 +426,7 @@ cmd_distcc_env() {
         port=$TD_PORT
         case $h in *:*) port=${h##*:}; h=${h%:*};; esac
         info=$(ping_remote "$h" "$port" 2>/dev/null) || continue
-        read -r hh ss pp vv <<<"$info"
+        read -r hh ss pp vv uu <<<"$info"
         hosts+=("$h:$TD_DISTCC_PORT"); n=$((n + 1))
     done <<<"$list"
     [ "$n" -gt 0 ] || { log "no slaves reachable"; return 2; }
@@ -477,8 +478,8 @@ cmd_run() {
         tar_dir "$sync_src" "$tarfile" || die "--sync: could not tar $sync_src"
     fi
 
-    local -a hosts=() ports=() names=() slots=()
-    local h port info hh ss pp vv total=0
+    local -a hosts=() ports=() names=() slots=() users=()
+    local h port info hh ss pp vv uu total=0
     while IFS= read -r h; do
         [ -z "$h" ] && continue
         port=$TD_PORT
@@ -491,12 +492,12 @@ cmd_run() {
             [ "$ok" = 1 ] || continue
         fi
         if info=$(ping_remote "$h" "$port" 2>/dev/null); then
-            read -r hh ss pp vv <<<"$info"
+            read -r hh ss pp vv uu <<<"$info"
         else
             log "slave $h:$port is unreachable"
             continue
         fi
-        hosts+=("$h"); ports+=("$port"); names+=("$hh"); slots+=("$ss")
+        hosts+=("$h"); ports+=("$port"); names+=("$hh"); slots+=("$ss"); users+=("${uu:-}")
         total=$(( total + ss ))
     done <<<"$list"
 
@@ -512,7 +513,7 @@ cmd_run() {
     local i
     for i in "${!hosts[@]}"; do
         local rcmd
-        rcmd=$(render "$cmd" "${names[$i]}" "${slots[$i]}" "$total")
+        rcmd=$(render "$cmd" "${names[$i]}" "${slots[$i]}" "$total" "" "${users[$i]}")
         (
             local rc=0 out
             out=$(run_remote "${hosts[$i]}" "${ports[$i]}" "$rcmd" "${cwd:-$TD_WORKDIR}" \
@@ -523,7 +524,7 @@ cmd_run() {
     done
     if [ "$local_run" = 1 ]; then
         local lcmd
-        lcmd=$(render "$cmd" "$(td_hostname)" "$(slots_for)" "$total" "$TD_WORKDIR")
+        lcmd=$(render "$cmd" "$(td_hostname)" "$(slots_for)" "$total" "$TD_WORKDIR" "${USER:-unknown}")
         (
             local rc=0
             run_local "$lcmd" >"$tmp/local" 2>&1 || rc=$?
@@ -536,7 +537,9 @@ cmd_run() {
     for i in "${!hosts[@]}"; do
         rc=$(cat "$tmp/$i.rc" 2>/dev/null || echo 1)
         if [ "$quiet" = 1 ] && [ "$rc" -eq 0 ]; then continue; fi
-        printf '===== %s exit=%s =====\n' "${names[$i]}" "$rc"
+        local label=${names[$i]}
+        [ -n "${users[$i]:-}" ] && label="$label (${users[$i]})"
+        printf '===== %s exit=%s =====\n' "$label" "$rc"
         cat "$tmp/$i" 2>/dev/null
         printf '\n'
         [ "$rc" -ne 0 ] && worst=1
@@ -587,6 +590,7 @@ Placeholders in <command>:
   {total_slots}  sum of all cores
   {dir}          working directory on that slave
   {host}         slave name
+  {user}         user running the slave
 
 Options for run/build:
   --sync DIR      mirror DIR to every slave before running; {dir} is the copy

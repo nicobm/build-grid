@@ -3,7 +3,7 @@
 
 It speaks just enough of the TD1 protocol:
 
-  TD1 PING <nonce>                     -> TD1 PONG <host> <slots> <port> <ver>
+  TD1 PING <nonce>                     -> TD1 PONG <host> <slots> <port> <ver> <user>
   TD1 JOB <nonce> <ts> <auth> <id> <tmo> <b64cwd> <cmdlen> <syncsize> <hash>
                                        -> TD1 OK <nonce> <ts> <auth>
                                           <command output>
@@ -26,6 +26,7 @@ import threading
 HOST = "fakeslave"
 SLOTS = 8
 VERSION = "2.0.0"
+USER = "fakeuser"
 
 
 def handle(conn, port):
@@ -42,7 +43,7 @@ def handle(conn, port):
 
         if text.startswith("TD1 PING "):
             conn.sendall(
-                ("TD1 PONG %s %s %s %s\n" % (HOST, SLOTS, port, VERSION)).encode()
+                ("TD1 PONG %s %s %s %s %s\n" % (HOST, SLOTS, port, VERSION, USER)).encode()
             )
             return
 
@@ -93,7 +94,7 @@ def handle(conn, port):
 
 
 def main():
-    global HOST, SLOTS
+    global HOST, SLOTS, USER
     args = sys.argv[1:]
     port = 47924
     if args and args[0].isdigit():
@@ -104,6 +105,8 @@ def main():
             HOST = args.pop(0)
         elif flag == "--slots" and args:
             SLOTS = int(args.pop(0))
+        elif flag == "--user" and args:
+            USER = args.pop(0)
         else:
             sys.exit("unknown argument: %s" % flag)
 

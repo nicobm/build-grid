@@ -42,6 +42,7 @@ TD_IN_CONTAINER=${TD_IN_CONTAINER:-0}
 TD_NO_CONTAINER=${TD_NO_CONTAINER:-0}
 TD_QUIET=${TD_QUIET:-0}
 TD_CONTAINER_NAME=${TD_CONTAINER_NAME:-podman-distcc-slave}
+TD_USER=${TD_USER:-$(id -un 2>/dev/null || echo unknown)}
 
 log() { [ "${TD_QUIET:-0}" = 1 ] || printf '[slave] %s\n' "$*" >&2; }
 die() { printf '[slave] error: %s\n' "$*" >&2; exit 2; }
@@ -70,6 +71,7 @@ slots_for() {
     printf '%s' "$s"
 }
 td_hostname() { printf '%s' "${TD_NAME:-${HOSTNAME:-$(cat /etc/hostname 2>/dev/null || echo localhost)}}"; }
+td_user() { printf '%s' "${TD_USER:-unknown}"; }
 
 lan_ip() {
     local ip
@@ -162,6 +164,7 @@ ensure_container() {
         -e HOME=/workspace \
         -e TD_IN_CONTAINER=1 \
         -e TD_NAME="$hn" \
+        -e TD_USER="$TD_USER" \
         -e TD_CPU="$TD_CPU" \
         -e TD_PORT="$TD_PORT" \
         -e TD_WORKDIR="$TD_WORKDIR" \
@@ -214,7 +217,7 @@ handle_job() {
     IFS= read -r -t 10 line || exit 1
     case $line in
         "TD1 PING "*)
-            printf 'TD1 PONG %s %s %s %s\n' "$(td_hostname)" "$(slots_for)" "$TD_PORT" "$VERSION"
+            printf 'TD1 PONG %s %s %s %s %s\n' "$(td_hostname)" "$(slots_for)" "$TD_PORT" "$VERSION" "$(td_user)"
             exit 0
             ;;
         "TD1 JOB "*) ;;
@@ -347,8 +350,8 @@ esac
 
 case ${1:-} in
     --status)
-        printf 'host=%s slots=%s port=%s cpu=%s%% version=%s\n' \
-            "$(td_hostname)" "$(slots_for)" "$TD_PORT" "$TD_CPU" "$VERSION"
+        printf 'host=%s user=%s slots=%s port=%s cpu=%s%% version=%s\n' \
+            "$(td_hostname)" "$(td_user)" "$(slots_for)" "$TD_PORT" "$TD_CPU" "$VERSION"
         podman ps --filter "name=$TD_CONTAINER_NAME" 2>/dev/null || true
         exit 0
         ;;

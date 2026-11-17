@@ -179,6 +179,7 @@ TD_MOUNT=$PWD ./master.sh run --sync . -- 'ls -la; ./otomedius-recomp .'
 | `{total_slots}` | suma de núcleos de todos los slaves               |
 | `{dir}`         | directorio de trabajo en ese slave                |
 | `{host}`        | nombre del slave                                  |
+| `{user}`        | usuario que corre el slave                        |
 
 ### Opciones de `run` / `build`
 
