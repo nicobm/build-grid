@@ -376,7 +376,8 @@ scan_and_cache() {
         log "scan found no workers; keeping cached list"
     fi
     [ -s "$TD_SECRET_FILE" ] && secret=$(<"$TD_SECRET_FILE")
-    if [ "${TD_ROLE:-}" = master ] && [ -n "$secret" ] && [ -n "$found" ]; then
+    if [ "${TD_ROLE:-}" = master ] && [ "${TD_ENROLL:-1}" = 1 ] &&
+       [ -n "$secret" ] && [ -n "$found" ]; then
         local h p
         while IFS=: read -r h p; do
             [ -n "$h" ] && enroll_worker "$h" "${p:-$TD_PORT}" "$secret" >/dev/null 2>&1 || true
@@ -587,6 +588,11 @@ $synchash")
 
     IFS= read -r -t "$((tmo + 60))" line <&3 || { exec 3<&- 2>/dev/null; return 1; }
     if [ "$line" = "TD1 NEEDSECRET" ]; then
+        if [ "${TD_ENROLL:-1}" != 1 ]; then
+            printf 'worker %s has no secret and TD_ENROLL=0; refusing to send it\n' "$host" >&2
+            exec 3<&- 2>/dev/null
+            return 1
+        fi
         printf 'TD1 SECRET %s\n' "$SECRET" >&3
         IFS= read -r -t "$((tmo + 60))" line <&3 || { exec 3<&- 2>/dev/null; return 1; }
     fi

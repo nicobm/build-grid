@@ -508,12 +508,19 @@ nunca espera conexiones entrantes.
 Sólo en cada **slave** (es el único que recibe conexiones):
 
 ```bash
-sudo firewall-cmd --add-port=47824/tcp --permanent
+# sólo desde la LAN, no desde cualquier origen:
+sudo firewall-cmd --permanent --add-rich-rule=\
+'rule family=ipv4 source address=192.168.1.0/24 port port=47824 protocol=tcp accept'
+# sólo si usás distcc (el sharding de zig no lo usa):
+sudo firewall-cmd --permanent --add-rich-rule=\
+'rule family=ipv4 source address=192.168.1.0/24 port port=3632 protocol=tcp accept'
 sudo firewall-cmd --reload
 ```
 
-En el master no hay nada que abrir. Si el firewall del slave usa otra zona,
-abrí `47824/tcp` en la zona de la LAN.
+En el master no hay nada que abrir *si está detrás de NAT*. Su listener TD1
+usa la red del host y **no** tiene nftables; si lo pasás a bridge o tiene IP
+pública, protegelo con el firewall del host. No hagas port-forwarding de
+`47824`, `3632` ni `47825` desde el router.
 
 ### Verificar
 
@@ -526,19 +533,45 @@ ss -ltnp | grep 47824       # en el slave: el listener
 
 ## 8. Seguridad
 
+**Modelo real: LAN de confianza.** No es zero-trust. Si la LAN tiene invitados,
+IoT o dispositivos que no controlás, no la considers segura.
+
 - Todo el protocolo va firmado con HMAC-SHA256 usando un secreto compartido
-  (`/workspace/.config/secret`, modo 600). Sin el secreto, un slave no se
+  (`/workspace/.config/secret`, modo 600). Sin el secreto, un worker no se
   registra y un job no se ejecuta.
-- El secreto se genera solo en el master y se entrega al slave en el primer
-  contacto (trust-on-first-use, como un `ssh` la primera vez). Si no querés eso,
-  poné `TD_ENROLL=0` en el master y copiá el archivo a mano.
+- **Trust-on-first-use:** con `TD_ENROLL=1` (default), cualquier host de la LAN
+  que conteste un `TD1 PING` con un PONG puede recibir el secreto: el master
+  no autentica el PONG y manda `TD1 ENROLL <secreto>` al escanear, o
+  `TD1 SECRET <secreto>` si el worker dice `NEEDSECRET`. Con ese secreto puede
+  mandar jobs a **todos** los workers (comandos arbitrarios dentro de los
+  contenedores). Si tu LAN no es confiable:
+  - poné `TD_ENROLL=0` en el **master y en los workers** (el master ya no
+    manda el secreto en scan ni en `NEEDSECRET`; el worker no se enrola solo);
+  - copiá `/workspace/.config/secret` a mano en cada worker (`secret`/`join`);
+  - limitá hosts con `TD_SLAVES`/`TD_EXCLUDE`; y/o
+  - corré todo dentro de WireGuard.
+- **No hay cifrado:** `ENROLL`/`NEEDSECRET` mandan el secreto en claro y los
+  jobs también. En Wi-Fi con WPA2 un tercero normalmente no lo ve, pero en una
+  LAN abierta o comprometida sí.
 - El HMAC incluye `ts` y `nonce`, pero v3 **no** valida ventana de reloj ni
-  cachea nonces: un job capturado podría reenviarse. En una LAN de confianza
-  es aceptable; si no lo es, usá WireGuard o agregá replay protection antes
-  de exponer el puerto.
-- **No hay cifrado del tráfico.** Es una LAN de confianza. Si no lo es, corré
-  todo dentro de WireGuard.
-- Los slaves no ven el filesystem del host y no tienen salida a internet.
+  cachea nonces: un job capturado puede reenviarse.
+- Los workers no ven el filesystem del host y su nftables bloquea **salida** a
+  internet (sólo RFC1918), pero **la entrada de `47824`/`3632` está abierta a
+  cualquier origen** que llegue al host. El límite exterior es el firewall del
+  host/NAT. Abrí esos puertos sólo para la subred de la LAN y no los expongas
+  al WAN. El listener del master usa red host y no tiene nft.
+- `distccd` (3632) **no está autenticado**; `--allow` sólo limita a RFC1918.
+  Cualquier host de la LAN puede usar la CPU del worker. Si tu build usa
+  sharding TD1 (zig), no lo necesitás: no publiques 3632.
+- `serve` bindea a loopback por defecto. Si lo abrís a la LAN, el token viaja
+  sin cifrar y da el mismo poder que el master (run/build en los contenedores).
+- Cualquiera con el secreto (incluido un agente que lea el volumen) puede
+  ejecutar comandos en los contenedores, leer/escribir el workspace y usar la
+  LAN. En el master, además, los jobs corren con `--network=host`: pueden
+  alcanzar servicios locales del host y internet (no su filesystem). Tratá el
+  secreto y el agente como confiables.
+- Para un entorno hostil: WireGuard entre nodos, `TD_ENROLL=0`, firewall de
+  ingreso restringido a la subred, sin distcc y sin `serve` fuera de loopback.
 
 ---
 
