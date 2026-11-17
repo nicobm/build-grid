@@ -1305,6 +1305,12 @@ cmd_ps() {
     podman ps -a --filter "name=$TD_CONTAINER_NAME"
 }
 
+cmd_id() {
+    podman container exists "$TD_CONTAINER_NAME" 2>/dev/null ||
+        die "container '$TD_CONTAINER_NAME' does not exist; run: $0 up"
+    podman inspect -f '{{.Id}}' "$TD_CONTAINER_NAME"
+}
+
 cmd_serve() {
     local listen=127.0.0.1:47825 token='' token_file='' max_timeout=7200
     while [ $# -gt 0 ]; do
@@ -1455,6 +1461,7 @@ with --master or --worker.  With no arguments it starts the daemon.
   ./recomp-farm.sh run   [--sync DIR | --kit SHA] [--cwd DIR] [--local]
                          [--hosts LIST] [--timeout SEC] [--quiet] -- <command>
   ./recomp-farm.sh sync DIR [--hosts LIST] [--timeout SEC] [--quiet]
+  ./recomp-farm.sh id
   ./recomp-farm.sh logs [LINES]
   ./recomp-farm.sh serve [--listen HOST:PORT] [--token T | --token-file F]
                          [--max-timeout SEC]
@@ -1500,6 +1507,7 @@ case ${1:-} in
     run) shift; cmd_run "$@";;
     build) shift; cmd_build "$@";;
     sync) shift; cmd_sync "$@";;
+    id) shift; cmd_id "$@";;
     logs) shift; cmd_logs "$@";;
     serve) shift; cmd_serve "$@";;
     secret) shift; cmd_secret "$@";;
