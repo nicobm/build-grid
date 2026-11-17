@@ -379,6 +379,7 @@ ss -ltnp | grep 47824       # en el slave: el listener
 | Síntoma | Causa / solución |
 |---|---|
 | El build de la imagen falla | Esa máquina no tiene internet. Construila en otra y pasala con `podman save ... \| podman load`, o corré `podman build -t localhost/recomp-farm:arch -f Containerfile .` a mano. |
+| `failed to chown temporary download directory ... Operation not permitted` | Es el sandbox de pacman 7 en un build rootless (`DownloadUser = alpm`). El `Containerfile` ya pasa `--disable-sandbox`; en un Containerfile propio agregalo, o comentá `DownloadUser` en `/etc/pacman.conf`. |
 | `could not install the LAN-only firewall` | El contenedor necesita `--cap-add=NET_ADMIN` (ya está en el script). Si tu podman no lo permite, `TD_LAN_ONLY=0`. |
 | `no slaves found` | El master no ve el puerto 47824. Revisá el firewall del slave y probá `TD_SLAVES=<ip> ./master.sh status` o `TD_SCAN="192.168.5.0/24" ./master.sh discover`. |
 | `master rejected us: TD1 ERR bad auth` | Secretos distintos. Borrá `/workspace/.config/secret` en el slave y reiniciá (se re-enrola). |

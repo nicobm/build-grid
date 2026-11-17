@@ -17,7 +17,13 @@ ENV LANG=C.UTF-8
 # Arch images are point-in-time snapshots: sync the databases and upgrade the
 # base in the same transaction as the install, so a stale layer never mixes
 # old and new packages. --needed skips what the base already has.
-RUN pacman -Syu --noconfirm --needed \
+#
+# --disable-sandbox: pacman 7 downloads as the `alpm` user (DownloadUser in
+# pacman.conf).  In a rootless `podman build` that chown fails with
+# "failed to chown temporary download directory ... Operation not permitted"
+# because the build user namespace cannot switch to alpm.  The sandbox is
+# pointless for a throwaway build container, so keep downloads in-process.
+RUN pacman -Syu --noconfirm --needed --disable-sandbox \
         bash \
         socat \
         openssl \
