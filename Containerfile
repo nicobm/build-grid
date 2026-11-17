@@ -18,42 +18,40 @@ FROM docker.io/library/archlinux:base-devel
 
 ENV LANG=C.UTF-8
 
-# Deliberately NOT `pacman -Syu`: a full system upgrade on top of a minimal
-# image creates a ~1.4 GiB layer in a single step, and rootless buildah can
-# spend a very long time (or look hung) committing it, especially with
-# fuse-overlayfs/vfs.  `-Sy --needed <pkg>` only adds the delta; pacman still
-# upgrades any dependency a new package requires.
+# Arch does NOT support partial upgrades: when Openssl goes 3 -> 4 the whole
+# reverse dependency chain is rebuilt (curl, pacman, sudo, libarchive...).
+# Installing a new package without `-u` fails with
+# "installing openssl breaks dependency 'libcrypto.so=3-64'".
+#
+# `-Syu` is therefore required.  On top of `base-devel` it only rewrites files
+# already present; the package cache is deleted in the same layer so the
+# downloaded .pkg files are not committed.
 #
 # --disable-sandbox: pacman 7 downloads as the `alpm` user (DownloadUser in
 # pacman.conf).  In a rootless `podman build` that chown fails with
 # "failed to chown temporary download directory ... Operation not permitted"
 # because the build user namespace cannot switch to alpm.  The sandbox is
 # pointless for a throwaway build container, so keep downloads in-process.
-#
-# The cache and sync DBs are deleted in the same layer: they are not part of
-# the image and deleting them here keeps the commit small.
-RUN pacman -Sy --noconfirm --needed --disable-sandbox \
-        bash \
+RUN pacman -Syu --noconfirm --disable-sandbox \
+    && rm -rf /var/cache/pacman/pkg/*
+
+# Farm runtime + the pieces `base-devel` does not carry.  Split from the zig
+# install so each layer stays smaller: rootless buildah commits a huge layer
+# very slowly (fuse-overlayfs/vfs), which looks like a hang.
+RUN pacman -S --noconfirm --needed --disable-sandbox \
         socat \
         openssl \
         nftables \
         iproute2 \
         inetutils \
-        tar \
-        gzip \
-        coreutils \
-        findutils \
         procps-ng \
-        util-linux \
-        grep \
-        sed \
-        gawk \
-        diffutils \
-        ca-certificates \
         cmake \
         distcc \
-        zig \
-    && rm -rf /var/cache/pacman/pkg/* /var/lib/pacman/sync/*
+    && rm -rf /var/cache/pacman/pkg/*
+
+# zig 0.17.1 from extra (pulls clang22, lld22 and llvm22-libs).
+RUN pacman -S --noconfirm --needed --disable-sandbox zig \
+    && rm -rf /var/cache/pacman/pkg/*
 
 # What the farm uses (on top of base-devel: gcc, g++, make, autotools):
 #   distcc  - distributed compilation; workers run distccd

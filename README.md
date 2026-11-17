@@ -116,14 +116,17 @@ podman build -t localhost/recomp-farm:arch -f Containerfile .
 Podés correrlo a mano si querés ver el progreso, pero es opcional.
 
 La imagen parte de **`archlinux:base-devel`** (ya trae gcc, make, autotools y
-perl) y agrega bash, socat, openssl, nftables, iproute2, `cmake`, `distcc` y
+perl) y agrega socat, openssl, nftables, iproute2, `cmake`, `distcc` y
 **zig 0.17.1** del repo `extra`. Arch es *rolling*: si reconstruís la imagen
 más adelante, zig puede venir en una versión más nueva; lo importante es que
 todos los nodos usen la misma imagen.
 
-No se hace `pacman -Syu`: se instala solo el delta sobre la imagen base. Un
-upgrade completo genera ~1.4 GiB en una sola capa y `podman build` rootless
-puede tardar muchísimo (o parecer colgado) al commitearla.
+El `Containerfile` hace `pacman -Syu` porque **Arch no soporta upgrades
+parciales** (por ejemplo, cuando OpenSSL pasa de 3 a 4 hay que actualizar todo
+lo que linkea contra él). Como parte de `base-devel`, el upgrade solo reescribe
+archivos que ya están en la capa base: no vuelve a instalar ~1 GiB de toolchain.
+El build se divide en varias capas (upgrade, runtime, zig) para que buildah no
+tenga que commitear una sola capa gigante.
 
 Arch usa **glibc** (igual que Fedora/Debian), no musl como Alpine, así que los
 objetos de distcc son compatibles con el host y entre nodos.
@@ -384,7 +387,8 @@ ss -ltnp | grep 47824       # en el slave: el listener
 |---|---|
 | El build de la imagen falla | Esa máquina no tiene internet. Construila en otra y pasala con `podman save ... \| podman load`, o corré `podman build -t localhost/recomp-farm:arch -f Containerfile .` a mano. |
 | `failed to chown temporary download directory ... Operation not permitted` | Es el sandbox de pacman 7 en un build rootless (`DownloadUser = alpm`). El `Containerfile` ya pasa `--disable-sandbox`; en un Containerfile propio agregalo, o comentá `DownloadUser` en `/etc/pacman.conf`. |
-| El build queda "colgado" después de `removing unused sync repositories...` | Es buildah commiteando una capa enorme en rootless (`fuse-overlayfs`/`vfs`). La imagen actual parte de `archlinux:base-devel` y no hace `pacman -Syu`, así que la capa es mucho más chica. Si quedó basura de intentos viejos: `podman system df` y, si hace falta, `podman system prune -f`. |
+| El build queda "colgado" al final de un `RUN` | Es buildah commiteando una capa grande en rootless (`fuse-overlayfs`/`vfs`). La imagen usa `archlinux:base-devel` y divide el build en capas más chicas para minimizarlo. Si quedó basura de intentos viejos: `podman system df` y, si hace falta, `podman system prune -f`. |
+| `installing openssl breaks dependency 'libcrypto.so=3-64'` | Upgrade parcial de Arch (se instaló un paquete sin `-Syu`). El `Containerfile` actual hace `pacman -Syu`; no saques el flag ni instales paquetes sueltos sin actualizar el resto. |
 | `could not install the LAN-only firewall` | El contenedor necesita `--cap-add=NET_ADMIN` (ya está en el script). Si tu podman no lo permite, `TD_LAN_ONLY=0`. |
 | `no slaves found` | El master no ve el puerto 47824. Revisá el firewall del slave y probá `TD_SLAVES=<ip> ./master.sh status` o `TD_SCAN="192.168.5.0/24" ./master.sh discover`. |
 | `master rejected us: TD1 ERR bad auth` | Secretos distintos. Borrá `/workspace/.config/secret` en el slave y reiniciá (se re-enrola). |
