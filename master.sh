@@ -24,6 +24,7 @@ set -uo pipefail
 
 TD_VERSION=1
 SELF=$(readlink -f -- "${BASH_SOURCE[0]}")
+SELF_DIR=$(dirname -- "$SELF")
 
 # ---------------------------------------------------------------------------
 # configuration
@@ -166,14 +167,27 @@ td_env_pairs() {
     done
 }
 
+ensure_image() {
+    podman image exists "$TD_IMAGE" 2>/dev/null && return 0
+    local cf=$SELF_DIR/Containerfile
+    if [ ! -r "$cf" ]; then
+        die "image '$TD_IMAGE' not found and there is no Containerfile in $SELF_DIR.
+Build it manually:  podman build -t $TD_IMAGE -f /ruta/Containerfile /ruta"
+    fi
+    log "image '$TD_IMAGE' not found: building it now (only step that needs internet)"
+    if ! podman build -t "$TD_IMAGE" -f "$cf" "$SELF_DIR"; then
+        die "build failed. If this machine has no internet, build it elsewhere and:
+  podman save $TD_IMAGE | ssh <esta-maquina> podman load"
+    fi
+    log "image ready"
+}
+
 ensure_container() {
     [ "${TD_NO_TOOLBOX:-0}" = 1 ] && return 0
     in_container && return 0
 
     command -v podman >/dev/null 2>&1 || die "podman not found"
-    podman image exists "$TD_IMAGE" 2>/dev/null || die "image '$TD_IMAGE' not found.
-Build it once (the only step that needs internet):
-  podman build -t $TD_IMAGE -f Containerfile ."
+    ensure_image
     podman volume exists "$TD_VOLUME" 2>/dev/null || podman volume create "$TD_VOLUME" >/dev/null
 
     local -a pairs pargs mounts

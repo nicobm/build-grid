@@ -75,13 +75,15 @@ hace que funcione a través de NAT.
 
 ### 2.1 Imagen (una sola vez, único paso con internet)
 
-En **todas** las máquinas (master y slaves):
+En **todas** las máquinas (master y slaves) no hay que hacer nada especial: la
+primera vez que corras `./master.sh` o `./slave.sh`, si la imagen no existe, el
+script la construye solo:
 
 ```bash
-git clone <este repo> ~/podman-distcc
-cd ~/podman-distcc
 podman build -t localhost/podman-distcc:alpine -f Containerfile .
 ```
+
+Podés correrlo a mano si querés ver el progreso, pero es opcional.
 
 La imagen es **Alpine latest** (el último *stable*, no `edge`). Trae bash, socat,
 openssl, nftables, coreutils, util-linux y el toolchain (`build-base`, `make`,
@@ -330,7 +332,7 @@ ss -ltnp | grep 47824       # el hub escuchando
 
 | Síntoma | Causa / solución |
 |---|---|
-| `image 'localhost/podman-distcc:alpine' not found` | `podman build -t localhost/podman-distcc:alpine -f Containerfile .` |
+| El build de la imagen falla | Esa máquina no tiene internet. Construila en otra y pasala con `podman save ... \| podman load`, o corré `podman build -t localhost/podman-distcc:alpine -f Containerfile .` a mano. |
 | `could not install the LAN-only firewall` | El contenedor necesita `--cap-add=NET_ADMIN` (ya está en el script). Si tu podman no lo permite, `TD_LAN_ONLY=0`. |
 | `no slaves connected after 15s` | El slave no encuentra al master. Probá `TD_MASTER=<ip> ./slave.sh` y revisá el firewall del master. |
 | `master rejected us: TD1 ERR bad auth` | Secretos distintos. Borrá `/workspace/.config/secret` en el slave y reiniciá (se re-enrola). |
