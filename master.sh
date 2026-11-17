@@ -379,6 +379,16 @@ ensure_container() {
 # commands
 cmd_secret() { load_secret; printf '%s\n' "$SECRET"; }
 
+cmd_stop() {
+    if podman container exists podman-distcc-master 2>/dev/null; then
+        podman stop podman-distcc-master >/dev/null 2>&1 &&
+            log "stopped podman-distcc-master" ||
+            log "could not stop podman-distcc-master"
+    else
+        log "no master container running (it is ephemeral: it exits after each command)"
+    fi
+}
+
 cmd_discover() {
     load_secret
     local found
@@ -573,6 +583,7 @@ It never needs its own IP and never asks for one.
   ./master.sh build -- make -j{slots}
   ./master.sh distcc-env              print DISTCC_HOSTS for the slaves
   ./master.sh secret                  print the shared secret
+  ./master.sh stop                    stop a running master job (normally it exits alone)
 
   ./master.sh                         same as `status` (default action)
   ./master.sh 80                      same, and cap this machine at 80% for --local
@@ -615,6 +626,12 @@ esac
 
 CMD=${1:-status}
 [ $# -gt 0 ] && shift
+
+# `stop` acts on the host: the master container is ephemeral, so there is
+# nothing to enter. Handle it before ensure_container.
+case $CMD in
+    stop) cmd_stop; exit $?;;
+esac
 
 ensure_container "$CMD" "$@"
 

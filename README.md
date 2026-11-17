@@ -167,6 +167,9 @@ contacte (guarda el secreto).
 # ver el secreto compartido (para copiarlo a mano si hace falta)
 ./master.sh secret
 
+# cancelar un job del master que quedó colgado (normalmente sale solo)
+./master.sh stop
+
 # mandar el árbol de trabajo y correr ahí adentro
 TD_MOUNT=$PWD ./master.sh run --sync . -- 'ls -la; ./otomedius-recomp .'
 ```
