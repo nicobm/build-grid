@@ -32,6 +32,13 @@ externos (por ejemplo `tools/farm.py`) pueden mandarle un shard a
 `127.0.0.1:47824`. Su límite de CPU es el `TD_CPU` con el que lo levantaste
 (`bash recomp-farm.sh 100` = todos los núcleos).
 
+Cada `up` genera un **host y un usuario random** para el nodo (`e240`,
+`b650`, `f220`): es la identidad que ves en `status`, en el `TD1 PONG` y en
+`{host}`/`{user}`. No cambia el UID real del proceso (sigue siendo el usuario
+del host por `--userns=keep-id`); es una etiqueta para no filtrar el host.
+`TD_RANDOM_NAMES=0` vuelve a `hostname`/`id -un`; `--name NOMBRE` y
+`TD_USER=USUARIO` fijan la identidad a mano.
+
 ```bash
 # en cada máquina de la LAN (worker)
 bash recomp-farm.sh 60

@@ -39,6 +39,7 @@ TD_DISTCC_PORT=${TD_DISTCC_PORT:-3632}
 TD_CPU=${TD_CPU:-100}
 TD_SLOTS=${TD_SLOTS:-}
 TD_NICE=${TD_NICE:-10}
+TD_RANDOM_NAMES=${TD_RANDOM_NAMES:-1}
 TD_LAN_ONLY=${TD_LAN_ONLY:-1}
 TD_ENROLL=${TD_ENROLL:-1}
 TD_TIMEOUT=${TD_TIMEOUT:-900}
@@ -51,7 +52,7 @@ TD_SCAN_INTERVAL=${TD_SCAN_INTERVAL:-60}
 TD_EXCLUDE=${TD_EXCLUDE:-}
 TD_ROLE=${TD_ROLE:-auto}
 TD_NAME=${TD_NAME:-}
-TD_USER=${TD_USER:-$(id -un 2>/dev/null || echo unknown)}
+TD_USER=${TD_USER:-}
 TD_CONTAINER_NAME=${TD_CONTAINER_NAME:-recomp-farm}
 TD_IN_CONTAINER=${TD_IN_CONTAINER:-0}
 TD_QUIET=${TD_QUIET:-0}
@@ -94,6 +95,12 @@ slots_for() {
     [ "$s" -lt 1 ] 2>/dev/null && s=1
     [ -z "$s" ] && s=1
     printf '%s' "$s"
+}
+random_node_name() {
+    # e240 / b650 / f220 style: one letter + three hex digits.
+    local l
+    l=$(printf '%x' $((RANDOM % 6 + 10)))
+    printf '%s%03x' "$l" $((RANDOM % 4096))
 }
 warn_sync_size() { # $1=bytes $2=name
     local mb=$(( ${1:-0} / 1024 / 1024 ))
@@ -1153,8 +1160,22 @@ cmd_up() {
     [ "$quiet" = 1 ] && TD_QUIET=1
     [[ $TD_CPU =~ ^[0-9]+$ ]] && [ "$TD_CPU" -ge 1 ] && [ "$TD_CPU" -le 100 ] ||
         die "CPU percent must be 1-100 (got '$TD_CPU')"
-    [ -n "$TD_NAME" ] || TD_NAME=$(hostname 2>/dev/null || cat /etc/hostname 2>/dev/null || echo localhost)
+    if [ -z "$TD_NAME" ]; then
+        if [ "${TD_RANDOM_NAMES:-1}" = 1 ]; then
+            TD_NAME=$(random_node_name)
+        else
+            TD_NAME=$(hostname 2>/dev/null || cat /etc/hostname 2>/dev/null || echo localhost)
+        fi
+    fi
+    if [ -z "$TD_USER" ]; then
+        if [ "${TD_RANDOM_NAMES:-1}" = 1 ]; then
+            TD_USER=$(random_node_name)
+        else
+            TD_USER=$(id -un 2>/dev/null || echo unknown)
+        fi
+    fi
     TD_EXCLUDE=${TD_EXCLUDE:-$(lan_ips)}
+    log "node identity: host=$TD_NAME user=$TD_USER"
 
     command -v podman >/dev/null 2>&1 || die "podman not found"
     ensure_image
