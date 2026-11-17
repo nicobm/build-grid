@@ -1,4 +1,4 @@
-# podman-distcc
+# recomp-farm
 
 Granja de compilación y pruebas **100% LAN** para el taller de recompilación de
 juegos. Un `master.sh` manda comandos a N `slave.sh` y devuelve los logs.
