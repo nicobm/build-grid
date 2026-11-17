@@ -261,14 +261,16 @@ scan_lan() {
             case " ${TD_EXCLUDE:-} " in *" $ip "*) continue;; esac
             printf '%s\n' "$ip"
         done |
-        xargs -r -P "$TD_SCAN_WORKERS" -n 1 timeout "$TD_SCAN_TIMEOUT" bash -c '
-            h=$2; p=$1
+        xargs -r -P "$TD_SCAN_WORKERS" -n 1 timeout "$((TD_SCAN_TIMEOUT + 1))" bash -c '
+            h=$3; p=$1; t=$2
             exec 3<>/dev/tcp/$h/$p 2>/dev/null || exit 1
             printf "TD1 PING %s\n" "$$" >&3
-            IFS= read -r -t 1 l <&3 || { exec 3<&-; exit 1; }
+            # 1s was too tight when the VM is busy compiling in parallel;
+            # use the configured scan timeout for the PONG too.
+            IFS= read -r -t "$t" l <&3 || { exec 3<&-; exit 1; }
             exec 3<&- 2>/dev/null
             case $l in "TD1 PONG "*) printf "%s:%s\n" "$h" "$p";; esac
-        ' _ "$TD_PORT" 2>/dev/null)
+        ' _ "$TD_PORT" "$TD_SCAN_TIMEOUT" 2>/dev/null)
     if [ -z "$found" ] && [ -n "${TD_SCAN:-}" ]; then
         # A wrong-but-valid TD_SCAN must not hide a perfectly good farm.
         log "warning: TD_SCAN='$TD_SCAN' found no workers; trying auto-scan"

@@ -543,7 +543,8 @@ ss -ltnp | grep 47824       # en el slave: el listener
 | `installing openssl breaks dependency 'libcrypto.so=3-64'` | Upgrade parcial de Arch (se instaló un paquete sin `-Syu`). El `Containerfile` actual hace `pacman -Syu`; no saques el flag ni instales paquetes sueltos sin actualizar el resto. |
 | `could not install the LAN-only firewall` | El contenedor necesita `--cap-add=NET_ADMIN` (ya está en el script). Si tu podman no lo permite, `TD_LAN_ONLY=0`. |
 | `no slaves found` | El master no ve el puerto 47824. Revisá el firewall del worker y probá `TD_SLAVES=<ip> ./recomp-farm.sh status` o `TD_SCAN="192.168.5.0/24" ./recomp-farm.sh scan`. |
-| El master ve workers pero `slaves.cache` queda vacío | `TD_SCAN` con una subred o máscara equivocada. Ahora un `TD_SCAN` inválido o sin resultados hace fallback a auto-scan, pero conviene pasar la subred correcta (`TD_SCAN="192.168.1.0/24"`). |
+| El master ve workers pero `slaves.cache` queda vacío | `TD_SCAN` con una subred o máscara equivocada. Ahora un `TD_SCAN` inválido o sin resultados hace fallback a auto-scan, pero conviene pasar la subred correcta (`TD_SCAN="192.168.1.0/24"`). Ojo: el timeout interno del PING ahora usa `TD_SCAN_TIMEOUT` (antes 1 s fijo, se perdía bajo carga). |
+| Actualicé `recomp-farm.sh` y el master sigue con el comportamiento viejo | El daemon del contenedor leyó el script al arrancar. `handle_worker` usa el archivo nuevo en cada conexión, pero el `scanner_loop` corre la función vieja en memoria. Reiniciá: `./recomp-farm.sh down && bash recomp-farm.sh 100`. |
 | `master rejected us: TD1 ERR bad auth` | Secretos distintos. Borrá `/workspace/.config/secret` en el slave y reiniciá (se re-enrola). |
 | El job dice `working directory does not exist` | Usaste `--cwd` con una ruta que no existe en el slave. Usá `--sync`. |
 | `exit=124` | Timeout. Subí `--timeout`. |
